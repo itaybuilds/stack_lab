@@ -138,3 +138,18 @@ export const DEFAULT_SHAPE_DIMENSIONS: Record<ShapeKind, { width: number; height
   triangle: { width: 120, height: 96 },
   database: { width: 128, height: 84 },
 };
+
+export type ThemeMode = 'light' | 'dark';
+
+// High-contrast dark-canvas variants of the same five palette colors.
+export const PALETTE_STYLES_DARK: Record<PaletteColor, PaletteStyle> = {
+  slate: { name: 'Slate', stroke: '#cbd5e1', fill: '#1e293b', text: '#f1f5f9' },
+  blue: { name: 'Blue', stroke: '#60a5fa', fill: '#172554', text: '#dbeafe' },
+  red: { name: 'Red', stroke: '#f87171', fill: '#450a0a', text: '#fee2e2' },
+  green: { name: 'Green', stroke: '#4ade80', fill: '#052e16', text: '#dcfce7' },
+  amber: { name: 'Amber', stroke: '#fbbf24', fill: '#451a03', text: '#fef3c7' },
+};
+
+export function getPaletteStyles(theme: ThemeMode): Record<PaletteColor, PaletteStyle> {
+  return theme === 'dark' ? PALETTE_STYLES_DARK : PALETTE_STYLES;
+}

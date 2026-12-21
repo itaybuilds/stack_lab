@@ -1,24 +1,46 @@
-import { Minus, Plus, RotateCcw } from 'lucide-react';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Maximize, Minus, Plus } from 'lucide-react';
+import React, {
+  memo,
+  ReactNode,
+  Ref,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from 'react';
 import {
   ArrowDirection,
   Bounds,
   DiagramNode,
-  PALETTE_STYLES,
+  getPaletteStyles,
   PaletteColor,
+  PaletteStyle,
   Point,
   ShapeNode,
+  ThemeMode,
   ToolMode,
 } from '../domain/diagramModel';
 import {
   boundsCenter,
+  boundsIntersect,
   clamp,
+  computeContentBounds,
+  computeDragSnap,
   computeResizedBounds,
   distance,
+  getNodeBounds,
   hitTestNode,
+  nodesInRect,
+  rectFromPoints,
   ResizeHandle,
   scaleInkNode,
+  SnapGuide,
+  strokeToSmoothPath,
+  translateNode,
+  translateNodes,
   updateBoundConnectors,
+  wrapLabelLines,
 } from '../domain/geometry';
 import {
   canAutoFinalizeSingleStroke,
@@ -28,14 +50,46 @@ import {
   shouldSplitStrokeGroup,
 } from '../domain/recognition';
 
-type Viewport = {
+export type Viewport = {
   zoom: number;
   panX: number;
   panY: number;
 };
 
+export type DrawingBoardHandle = {
+  getVisibleWorldBounds: () => Bounds | undefined;
+  zoomToFit: () => void;
+  editLabel: (id: string) => void;
+  buildExportSvg: () => { svg: string; width: number; height: number } | null;
+};
+
 const MIN_ZOOM = 0.002;
 const MAX_ZOOM = 8;
+const EXPORT_FONT =
+  "'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif";
+const EMPTY_IDS: ReadonlySet<string> = new Set();
+
+type CanvasTheme = {
+  background: string;
+  labelBackground: string;
+  labelBorder: string;
+  labelText: string;
+};
+
+const CANVAS_THEMES: Record<ThemeMode, CanvasTheme> = {
+  light: {
+    background: '#ffffff',
+    labelBackground: '#ffffff',
+    labelBorder: '#cbd5e1',
+    labelText: '#334155',
+  },
+  dark: {
+    background: '#0e1626',
+    labelBackground: '#172133',
+    labelBorder: '#3d5070',
+    labelText: '#e2e8f0',
+  },
+};
 
 function clampZoom(z: number): number {
   return clamp(z, MIN_ZOOM, MAX_ZOOM);
@@ -48,15 +102,30 @@ function formatZoomPercent(zoom: number): string {
   return `${pct.toFixed(2)}%`;
 }
 
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
 type DrawingBoardProps = {
+  ref?: Ref<DrawingBoardHandle>;
   nodes: DiagramNode[];
   tool: ToolMode;
   activeColor: PaletteColor;
-  selectedId: string | null;
+  selectedIds: string[];
+  theme: ThemeMode;
+  /** Nodes the local AI just added or changed; they get a short purple pulse. */
+  highlightIds: string[];
+  initialViewport: Viewport | null;
+  onViewportChange: (viewport: Viewport) => void;
   onSelectNode: (id: string | null) => void;
+  onSelectNodes: (ids: string[]) => void;
   onCommitRecognition: (result: RecognitionResult, sourceStrokes: Point[][]) => void;
   onAddInk: (strokes: Point[][], color: PaletteColor) => void;
   onMoveNode: (id: string, dx: number, dy: number) => void;
+  onMoveNodes: (ids: string[], dx: number, dy: number) => void;
   onResizeNode: (id: string, bounds: Bounds) => void;
   onResizeConnectorEndpoint: (id: string, endpoint: 'start' | 'end', point: Point) => void;
   onUpdateLabel: (id: string, label: string) => void;
@@ -64,32 +133,32 @@ type DrawingBoardProps = {
   onDeleteNode: (id: string) => void;
   statusText: string;
   onStatusChange: (status: string) => void;
+  /** Floating toolbar slot (top center). */
+  topOverlay?: ReactNode;
+  /** Floating AI command bar slot (bottom center). */
+  bottomOverlay?: ReactNode;
+  /** Contextual actions that float next to the current selection. */
+  selectionOverlay?: ReactNode;
 };
 
 type EditingTarget =
   | { mode: 'node'; id: string; x: number; y: number; value: string }
   | { mode: 'new-text'; x: number; y: number; value: string };
 
-function pointsToSvgPath(pts: Point[]): string {
-  if (pts.length === 0) return '';
-  if (pts.length === 1) return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
-  let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
-  for (let i = 1; i < pts.length; i++) {
-    d += ` L ${pts[i].x.toFixed(1)} ${pts[i].y.toFixed(1)}`;
-  }
-  return d;
-}
+const LABEL_FONT_SIZE = 15;
+const LABEL_LINE_HEIGHT = 19;
 
-function renderShapeSvg(shape: ShapeNode, isSelected: boolean) {
+function renderShapeSvg(shape: ShapeNode, palette: PaletteStyle) {
   const { x, y, width, height } = shape.bounds;
   const cx = x + width / 2;
   const cy = y + height / 2;
-  const palette = PALETTE_STYLES[shape.color];
   const stroke = palette.stroke;
   const fill = palette.fill;
-  const strokeWidth = isSelected ? 2.5 : 2;
+  const strokeWidth = 2.25;
 
   let geometryEl: React.ReactNode;
+  // Fraction of the bounding box that is comfortably usable for label text
+  let labelWidthRatio = 0.88;
 
   switch (shape.kind) {
     case 'terminator':
@@ -105,6 +174,7 @@ function renderShapeSvg(shape: ShapeNode, isSelected: boolean) {
           strokeWidth={strokeWidth}
         />
       );
+      labelWidthRatio = 0.8;
       break;
     case 'circle':
     case 'ellipse':
@@ -119,6 +189,7 @@ function renderShapeSvg(shape: ShapeNode, isSelected: boolean) {
           strokeWidth={strokeWidth}
         />
       );
+      labelWidthRatio = 0.74;
       break;
     case 'diamond':
       geometryEl = (
@@ -130,6 +201,7 @@ function renderShapeSvg(shape: ShapeNode, isSelected: boolean) {
           strokeLinejoin="round"
         />
       );
+      labelWidthRatio = 0.6;
       break;
     case 'triangle':
       geometryEl = (
@@ -141,6 +213,7 @@ function renderShapeSvg(shape: ShapeNode, isSelected: boolean) {
           strokeLinejoin="round"
         />
       );
+      labelWidthRatio = 0.58;
       break;
     case 'parallelogram': {
       const skew = Math.min(24, width * 0.16);
@@ -153,6 +226,7 @@ function renderShapeSvg(shape: ShapeNode, isSelected: boolean) {
           strokeLinejoin="round"
         />
       );
+      labelWidthRatio = 0.72;
       break;
     }
     case 'database': {
@@ -190,7 +264,7 @@ function renderShapeSvg(shape: ShapeNode, isSelected: boolean) {
           y={y}
           width={width}
           height={height}
-          rx={5}
+          rx={6}
           fill={fill}
           stroke={stroke}
           strokeWidth={strokeWidth}
@@ -199,53 +273,175 @@ function renderShapeSvg(shape: ShapeNode, isSelected: boolean) {
       break;
   }
 
-  const labelY =
+  const labelCy =
     shape.kind === 'triangle'
-      ? y + height * 0.68
+      ? y + height * 0.66
       : shape.kind === 'database'
-        ? y + height * 0.60
-        : cy + 5;
+        ? y + height * 0.58
+        : cy;
+
+  const maxLines = clamp(Math.floor((height - 10) / LABEL_LINE_HEIGHT), 1, 3);
+  const lines = shape.label
+    ? wrapLabelLines(
+        shape.label,
+        Math.max(40, width * labelWidthRatio - 8),
+        LABEL_FONT_SIZE,
+        maxLines
+      )
+    : [];
+  const firstLineY = labelCy - ((lines.length - 1) * LABEL_LINE_HEIGHT) / 2;
 
   return (
-    <g>
+    <>
       {geometryEl}
-      {shape.label && (
+      {lines.length > 0 && (
         <text
-          x={cx}
-          y={labelY}
           textAnchor="middle"
+          dominantBaseline="central"
           fill={palette.text}
-          fontSize={14}
-          fontWeight={500}
-          className="select-none pointer-events-none"
+          fontSize={LABEL_FONT_SIZE}
+          fontWeight={600}
+          style={{ pointerEvents: 'none', userSelect: 'none' }}
         >
-          {shape.label}
+          {lines.map((line, idx) => (
+            <tspan key={idx} x={cx} y={firstLineY + idx * LABEL_LINE_HEIGHT}>
+              {line}
+            </tspan>
+          ))}
         </text>
       )}
-      {isSelected && (
-        <rect
-          x={x - 5}
-          y={y - 5}
-          width={width + 10}
-          height={height + 10}
-          rx={7}
-          fill="none"
-          stroke="#2563eb"
-          strokeWidth={1.5}
-          strokeDasharray="4 3"
-          className="pointer-events-none"
-        />
-      )}
-    </g>
+    </>
   );
 }
 
+type NodesLayerProps = {
+  ref?: Ref<SVGGElement>;
+  nodes: DiagramNode[];
+  palettes: Record<PaletteColor, PaletteStyle>;
+  canvasTheme: CanvasTheme;
+  freshIds: ReadonlySet<string>;
+};
+
+/**
+ * The committed diagram. Memoized so drawing a stroke, hovering, or panning never re-renders
+ * every node; also the exact subtree that SVG/PNG export serializes.
+ */
+const NodesLayer = memo(function NodesLayer({
+  ref,
+  nodes,
+  palettes,
+  canvasTheme,
+  freshIds,
+}: NodesLayerProps) {
+  return (
+    <g ref={ref}>
+      {nodes.map((node) => {
+        const p = palettes[node.color];
+        const enterClass = freshIds.has(node.id) ? 'node-enter' : undefined;
+
+        if (node.type === 'shape') {
+          return (
+            <g key={node.id} className={enterClass}>
+              {renderShapeSvg(node, p)}
+            </g>
+          );
+        }
+
+        if (node.type === 'connector') {
+          const dir: ArrowDirection = node.direction;
+          const markerEnd =
+            dir === 'single' || dir === 'double' ? `url(#arrow-end-${node.color})` : undefined;
+          const markerStart = dir === 'double' ? `url(#arrow-start-${node.color})` : undefined;
+          const mx = (node.start.point.x + node.end.point.x) / 2;
+          const my = (node.start.point.y + node.end.point.y) / 2;
+          const labelWidth = node.label ? Math.max(44, node.label.length * 7.4 + 18) : 0;
+
+          return (
+            <g key={node.id} className={enterClass}>
+              <line
+                x1={node.start.point.x}
+                y1={node.start.point.y}
+                x2={node.end.point.x}
+                y2={node.end.point.y}
+                stroke={p.stroke}
+                strokeWidth={2.25}
+                strokeLinecap="round"
+                markerEnd={markerEnd}
+                markerStart={markerStart}
+              />
+              {node.label && (
+                <g>
+                  <rect
+                    x={mx - labelWidth / 2}
+                    y={my - 12}
+                    width={labelWidth}
+                    height={24}
+                    rx={6}
+                    fill={canvasTheme.labelBackground}
+                    stroke={canvasTheme.labelBorder}
+                  />
+                  <text
+                    x={mx}
+                    y={my}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fontSize={12.5}
+                    fontWeight={500}
+                    fill={canvasTheme.labelText}
+                    style={{ pointerEvents: 'none', userSelect: 'none' }}
+                  >
+                    {node.label}
+                  </text>
+                </g>
+              )}
+            </g>
+          );
+        }
+
+        if (node.type === 'ink') {
+          return (
+            <g key={node.id}>
+              {node.strokes.map((st, idx) => (
+                <path
+                  key={idx}
+                  d={strokeToSmoothPath(st)}
+                  fill="none"
+                  stroke={p.stroke}
+                  strokeWidth={2.25}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              ))}
+            </g>
+          );
+        }
+
+        return (
+          <g key={node.id} className={enterClass}>
+            <text
+              x={node.position.x}
+              y={node.position.y}
+              textAnchor="middle"
+              fontSize={16}
+              fontWeight={600}
+              fill={p.stroke}
+              style={{ userSelect: 'none' }}
+            >
+              {node.text}
+            </text>
+          </g>
+        );
+      })}
+    </g>
+  );
+});
+
 const TOOL_HINTS: Record<ToolMode, string> = {
-  pen: 'Smart Pen · Draw any shape or arrow',
-  ink: 'Pen · Draw regular freehand ink',
-  select: 'Select · Drag, resize handles, or double-click to label',
-  erase: 'Erase · Click any object to remove it',
-  text: 'Text · Click canvas or shape to label',
+  pen: 'Smart Pen · draw any shape or arrow, then press Enter to label it',
+  ink: 'Pen · freehand ink, kept exactly as drawn',
+  select: 'Select · drag a box to select many, Shift-click to add, Ctrl/Cmd A selects all',
+  erase: 'Erase · click or sweep across objects',
+  text: 'Text · click the canvas or a shape',
 };
 
 type HandleDef = {
@@ -291,15 +487,85 @@ type ResizeState =
       currentPoint: Point;
     };
 
+type DragState = {
+  id: string;
+  /** Every node that moves with this drag (the whole selection when it has several). */
+  ids: string[];
+  /** Clicking without moving inside a multi-selection narrows it to the clicked node. */
+  collapseOnTap: boolean;
+  startPt: Point;
+  startBounds: Bounds;
+  snappable: boolean;
+  dx: number;
+  dy: number;
+};
+
+/** Outline around a node for selection, hover, and AI highlights (never exported). */
+function NodeOutline({
+  node,
+  zoom,
+  color,
+  dashed,
+  className,
+  widthPx = 1.5,
+}: {
+  node: DiagramNode;
+  zoom: number;
+  color: string;
+  dashed?: boolean;
+  className?: string;
+  widthPx?: number;
+}) {
+  const strokeWidth = widthPx / zoom;
+  if (node.type === 'connector') {
+    return (
+      <line
+        x1={node.start.point.x}
+        y1={node.start.point.y}
+        x2={node.end.point.x}
+        y2={node.end.point.y}
+        stroke={color}
+        strokeWidth={Math.max(7, 7 / zoom)}
+        strokeOpacity={0.28}
+        strokeLinecap="round"
+        className={className}
+      />
+    );
+  }
+  const b = getNodeBounds(node);
+  const pad = 5 / zoom;
+  return (
+    <rect
+      x={b.x - pad}
+      y={b.y - pad}
+      width={b.width + pad * 2}
+      height={b.height + pad * 2}
+      rx={7 / zoom}
+      fill="none"
+      stroke={color}
+      strokeWidth={strokeWidth}
+      strokeDasharray={dashed ? `${5 / zoom} ${4 / zoom}` : undefined}
+      className={className}
+    />
+  );
+}
+
 export function DrawingBoard({
+  ref,
   nodes,
   tool,
   activeColor,
-  selectedId,
+  selectedIds,
+  theme,
+  highlightIds,
+  initialViewport,
+  onViewportChange,
   onSelectNode,
+  onSelectNodes,
   onCommitRecognition,
   onAddInk,
   onMoveNode,
+  onMoveNodes,
   onResizeNode,
   onResizeConnectorEndpoint,
   onUpdateLabel,
@@ -307,13 +573,29 @@ export function DrawingBoard({
   onDeleteNode,
   statusText,
   onStatusChange,
+  topOverlay,
+  bottomOverlay,
+  selectionOverlay,
 }: DrawingBoardProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  // Resize handles and label editing apply to a single selected node
+  const selectedId = selectedIds.length === 1 ? selectedIds[0] : null;
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const defsRef = useRef<SVGDefsElement | null>(null);
+  const nodesLayerRef = useRef<SVGGElement | null>(null);
+  const activePathRef = useRef<SVGPathElement | null>(null);
 
-  const [viewport, setViewport] = useState<Viewport>({ zoom: 1, panX: 0, panY: 0 });
+  const palettes = getPaletteStyles(theme);
+  const canvasTheme = CANVAS_THEMES[theme];
+
+  const [viewport, setViewport] = useState<Viewport>(
+    () => initialViewport ?? { zoom: 1, panX: 0, panY: 0 }
+  );
   const viewportRef = useRef<Viewport>(viewport);
   viewportRef.current = viewport;
+  const viewAnimRef = useRef<number | null>(null);
+
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
 
   const [spacePressed, setSpacePressed] = useState(false);
   const spacePressedRef = useRef(false);
@@ -328,21 +610,30 @@ export function DrawingBoard({
     clearOnTap: boolean;
   } | null>(null);
 
-  const [activeStroke, setActiveStroke] = useState<Point[] | null>(null);
+  // The live stroke is drawn imperatively (no React render per pointer sample) for
+  // low-latency ink; only its start/end toggles React state.
+  const strokeRef = useRef<Point[] | null>(null);
+  const strokePathRef = useRef('');
+  const [isDrawing, setIsDrawing] = useState(false);
   const [pendingStrokes, setPendingStrokes] = useState<Point[][]>([]);
   const pendingRef = useRef<Point[][]>([]);
   const idleTimerRef = useRef<number | null>(null);
   const activeColorRef = useRef<PaletteColor>(activeColor);
   activeColorRef.current = activeColor;
 
-  const [dragState, setDragState] = useState<{
-    id: string;
-    startPt: Point;
-    dx: number;
-    dy: number;
+  const [dragState, setDragState] = useState<DragState | null>(null);
+  const [guides, setGuides] = useState<SnapGuide[]>([]);
+  const [marquee, setMarquee] = useState<{
+    start: Point;
+    current: Point;
+    startClient: { x: number; y: number };
+    base: string[];
+    moved: boolean;
   } | null>(null);
+  const marqueeKeyRef = useRef('');
   const [resizeState, setResizeState] = useState<ResizeState | null>(null);
   const [hoverCursor, setHoverCursor] = useState<string | null>(null);
+  const [hoverId, setHoverId] = useState<string | null>(null);
 
   const [editing, setEditing] = useState<EditingTarget | null>(null);
   const editInputRef = useRef<HTMLInputElement | null>(null);
@@ -351,38 +642,170 @@ export function DrawingBoard({
   const erasedThisDragRef = useRef<Set<string>>(new Set());
   const wasEditingOnDownRef = useRef(false);
 
-  const zoomAtCenter = useCallback((nextZoom: number) => {
+  // Touch: two fingers pinch-zoom and pan
+  const pointersRef = useRef(new Map<number, { x: number; y: number }>());
+  const pinchRef = useRef<{
+    startDist: number;
+    startMid: { x: number; y: number };
+    startViewport: Viewport;
+  } | null>(null);
+
+  const [freshIds, setFreshIds] = useState<ReadonlySet<string>>(EMPTY_IDS);
+  const prevIdsRef = useRef<Set<string> | null>(null);
+  const freshTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    onViewportChange(viewport);
+  }, [viewport, onViewportChange]);
+
+  const stopViewAnimation = useCallback(() => {
+    if (viewAnimRef.current !== null) {
+      cancelAnimationFrame(viewAnimRef.current);
+      viewAnimRef.current = null;
+    }
+  }, []);
+
+  const animateViewportTo = useCallback(
+    (target: Viewport) => {
+      stopViewAnimation();
+      if (prefersReducedMotion()) {
+        setViewport(target);
+        return;
+      }
+      const from = viewportRef.current;
+      const startedAt = performance.now();
+      const duration = 260;
+      const tick = (now: number) => {
+        const t = Math.min(1, (now - startedAt) / duration);
+        const eased = 1 - Math.pow(1 - t, 3);
+        setViewport({
+          zoom: from.zoom + (target.zoom - from.zoom) * eased,
+          panX: from.panX + (target.panX - from.panX) * eased,
+          panY: from.panY + (target.panY - from.panY) * eased,
+        });
+        viewAnimRef.current = t < 1 ? requestAnimationFrame(tick) : null;
+      };
+      viewAnimRef.current = requestAnimationFrame(tick);
+    },
+    [stopViewAnimation]
+  );
+
+  useEffect(() => stopViewAnimation, [stopViewAnimation]);
+
+  const getVisibleWorldBounds = useCallback((): Bounds | undefined => {
     const svg = svgRef.current;
+    if (!svg) return undefined;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return undefined;
     const vp = viewportRef.current;
-    const clamped = clampZoom(nextZoom);
-    if (!svg) {
-      setViewport({ ...vp, zoom: clamped });
+    return {
+      x: -vp.panX / vp.zoom,
+      y: -vp.panY / vp.zoom,
+      width: rect.width / vp.zoom,
+      height: rect.height / vp.zoom,
+    };
+  }, []);
+
+  const zoomAtCenter = useCallback(
+    (nextZoom: number) => {
+      const svg = svgRef.current;
+      const vp = viewportRef.current;
+      const clamped = clampZoom(nextZoom);
+      if (!svg) {
+        setViewport({ ...vp, zoom: clamped });
+        return;
+      }
+      const rect = svg.getBoundingClientRect();
+      const cx = rect.width / 2;
+      const cy = rect.height / 2;
+      const worldX = (cx - vp.panX) / vp.zoom;
+      const worldY = (cy - vp.panY) / vp.zoom;
+      animateViewportTo({
+        zoom: clamped,
+        panX: cx - worldX * clamped,
+        panY: cy - worldY * clamped,
+      });
+    },
+    [animateViewportTo]
+  );
+
+  const handleResetView = useCallback(() => {
+    animateViewportTo({ zoom: 1, panX: 0, panY: 0 });
+    onStatusChange('Reset view to 100%');
+  }, [animateViewportTo, onStatusChange]);
+
+  const zoomToFit = useCallback(() => {
+    const svg = svgRef.current;
+    const content = computeContentBounds(nodesRef.current);
+    if (!svg || !content) {
+      animateViewportTo({ zoom: 1, panX: 0, panY: 0 });
       return;
     }
     const rect = svg.getBoundingClientRect();
-    const cx = rect.width / 2;
-    const cy = rect.height / 2;
-    const worldX = (cx - vp.panX) / vp.zoom;
-    const worldY = (cy - vp.panY) / vp.zoom;
-    setViewport({
-      zoom: clamped,
-      panX: cx - worldX * clamped,
-      panY: cy - worldY * clamped,
+    // Leave room for the floating toolbar (top) and AI command bar (bottom)
+    const padX = 48;
+    const padTop = 84;
+    const padBottom = 150;
+    const availW = Math.max(80, rect.width - padX * 2);
+    const availH = Math.max(80, rect.height - padTop - padBottom);
+    const zoom = clamp(
+      Math.min(availW / Math.max(1, content.width), availH / Math.max(1, content.height)),
+      MIN_ZOOM,
+      1.5
+    );
+    const center = boundsCenter(content);
+    animateViewportTo({
+      zoom,
+      panX: padX + availW / 2 - center.x * zoom,
+      panY: padTop + availH / 2 - center.y * zoom,
     });
+    onStatusChange('Zoomed to fit');
+  }, [animateViewportTo, onStatusChange]);
+
+  // Pop-in animation for new nodes, and bring them into view when they land off-screen
+  // (for example an AI-placed shape next to an anchor outside the viewport).
+  useEffect(() => {
+    const ids = new Set(nodes.map((n) => n.id));
+    const prev = prevIdsRef.current;
+    prevIdsRef.current = ids;
+    if (!prev) return;
+    const added = nodes.filter((n) => !prev.has(n.id));
+    if (added.length === 0) return;
+
+    setFreshIds(new Set(added.map((n) => n.id)));
+    if (freshTimerRef.current !== null) window.clearTimeout(freshTimerRef.current);
+    freshTimerRef.current = window.setTimeout(() => {
+      freshTimerRef.current = null;
+      setFreshIds(EMPTY_IDS);
+    }, 420);
+
+    const visible = getVisibleWorldBounds();
+    const addedBounds = computeContentBounds(added);
+    if (visible && addedBounds && !boundsIntersect(visible, addedBounds)) {
+      const vp = viewportRef.current;
+      const center = boundsCenter(addedBounds);
+      animateViewportTo({
+        zoom: vp.zoom,
+        panX: (visible.width * vp.zoom) / 2 - center.x * vp.zoom,
+        panY: (visible.height * vp.zoom) / 2 - center.y * vp.zoom,
+      });
+    }
+  }, [nodes, getVisibleWorldBounds, animateViewportTo]);
+
+  useEffect(() => {
+    return () => {
+      if (freshTimerRef.current !== null) window.clearTimeout(freshTimerRef.current);
+    };
   }, []);
 
-  const handleResetView = useCallback(() => {
-    setViewport({ zoom: 1, panX: 0, panY: 0 });
-    onStatusChange('Reset view to 100%');
-  }, [onStatusChange]);
-
-  // Native non-passive wheel listener for smooth Excalidraw-style pinch/Ctrl+wheel zoom and pan
+  // Native non-passive wheel listener for cursor-anchored pinch/Ctrl+wheel zoom and pan
   useEffect(() => {
     const svg = svgRef.current;
     if (!svg) return;
 
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      stopViewAnimation();
       const vp = viewportRef.current;
 
       if (e.ctrlKey || e.metaKey) {
@@ -409,9 +832,9 @@ export function DrawingBoard({
 
     svg.addEventListener('wheel', onWheel, { passive: false });
     return () => svg.removeEventListener('wheel', onWheel);
-  }, []);
+  }, [stopViewAnimation]);
 
-  // Spacebar panning + Ctrl/Cmd +/-/0 zoom shortcuts
+  // Spacebar panning + zoom shortcuts
   useEffect(() => {
     const isTypingTarget = (el: EventTarget | null) => {
       const target = el as HTMLElement | null;
@@ -430,15 +853,19 @@ export function DrawingBoard({
         setSpacePressed(true);
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && (e.key === '=' || e.key === '+')) {
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && (e.key === '=' || e.key === '+')) {
         e.preventDefault();
         zoomAtCenter(viewportRef.current.zoom * 1.25);
-      } else if ((e.metaKey || e.ctrlKey) && e.key === '-') {
+      } else if (mod && e.key === '-') {
         e.preventDefault();
         zoomAtCenter(viewportRef.current.zoom / 1.25);
-      } else if ((e.metaKey || e.ctrlKey) && e.key === '0') {
+      } else if (mod && e.key === '0') {
         e.preventDefault();
-        setViewport({ zoom: 1, panX: 0, panY: 0 });
+        animateViewportTo({ zoom: 1, panX: 0, panY: 0 });
+      } else if (!mod && e.shiftKey && e.code === 'Digit1') {
+        e.preventDefault();
+        zoomToFit();
       }
     };
 
@@ -458,7 +885,7 @@ export function DrawingBoard({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [zoomAtCenter]);
+  }, [zoomAtCenter, zoomToFit, animateViewportTo]);
 
   const editingKey = editing
     ? editing.mode === 'node'
@@ -493,7 +920,7 @@ export function DrawingBoard({
     const result = recognizeStrokeGroup(strokes, activeColorRef.current);
     onCommitRecognition(result, strokes);
     if (result.type === 'shape') {
-      onStatusChange(`Recognized ${result.kind}`);
+      onStatusChange(`Recognized ${result.kind} · Enter to label`);
     } else if (result.type === 'connector') {
       const label =
         result.direction === 'none'
@@ -503,34 +930,76 @@ export function DrawingBoard({
             : 'arrow';
       onStatusChange(`Recognized ${label}`);
     } else {
-      const upgradedCap = nodes.some(
+      const upgradedCap = nodesRef.current.some(
         (n) => n.type === 'shape' && isCylinderBodyForCap(strokes, n) !== null
       );
       onStatusChange(upgradedCap ? 'Recognized database' : 'Kept as freehand ink');
     }
-  }, [clearIdleTimer, nodes, onCommitRecognition, onStatusChange]);
+  }, [clearIdleTimer, onCommitRecognition, onStatusChange]);
 
-  // Flush pending strokes if user switches away from Smart Pen or clears canvas
+  // Flush pending strokes if user switches away from Smart Pen
   useEffect(() => {
     if (tool !== 'pen' && pendingRef.current.length > 0) {
       flushPendingStrokes();
     }
+    setHoverId(null);
+    setHoverCursor(null);
   }, [tool, flushPendingStrokes]);
 
   useEffect(() => {
     return () => clearIdleTimer();
   }, [clearIdleTimer]);
 
-  const getBoardPoint = useCallback((e: React.PointerEvent | React.MouseEvent): Point => {
+  const clientToBoard = useCallback((clientX: number, clientY: number): Point => {
     const svg = svgRef.current;
     if (!svg) return { x: 0, y: 0 };
     const rect = svg.getBoundingClientRect();
     const vp = viewportRef.current;
     return {
-      x: (e.clientX - rect.left - vp.panX) / vp.zoom,
-      y: (e.clientY - rect.top - vp.panY) / vp.zoom,
+      x: (clientX - rect.left - vp.panX) / vp.zoom,
+      y: (clientY - rect.top - vp.panY) / vp.zoom,
     };
   }, []);
+
+  const getBoardPoint = useCallback(
+    (e: React.PointerEvent | React.MouseEvent): Point => clientToBoard(e.clientX, e.clientY),
+    [clientToBoard]
+  );
+
+  const beginStroke = (pt: Point) => {
+    strokeRef.current = [pt];
+    strokePathRef.current = `M ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`;
+    activePathRef.current?.setAttribute('d', strokePathRef.current);
+    setIsDrawing(true);
+  };
+
+  const extendStroke = (pt: Point) => {
+    const stroke = strokeRef.current;
+    if (!stroke) return;
+    const last = stroke[stroke.length - 1];
+    const minStep = Math.max(0.4, 1.6 / viewportRef.current.zoom);
+    if (distance(last, pt) < minStep) return;
+    // Curve through the previous sample to the midpoint, matching strokeToSmoothPath
+    if (stroke.length >= 2) {
+      const midX = (last.x + pt.x) / 2;
+      const midY = (last.y + pt.y) / 2;
+      strokePathRef.current += ` Q ${last.x.toFixed(1)} ${last.y.toFixed(1)} ${midX.toFixed(1)} ${midY.toFixed(1)}`;
+    }
+    stroke.push(pt);
+    activePathRef.current?.setAttribute(
+      'd',
+      `${strokePathRef.current} L ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`
+    );
+  };
+
+  const endStroke = (): Point[] | null => {
+    const stroke = strokeRef.current;
+    strokeRef.current = null;
+    strokePathRef.current = '';
+    activePathRef.current?.setAttribute('d', '');
+    setIsDrawing(false);
+    return stroke;
+  };
 
   const eraseAlongSegment = useCallback(
     (from: Point, to: Point) => {
@@ -560,52 +1029,108 @@ export function DrawingBoard({
     [nodes, onDeleteNode, onStatusChange]
   );
 
-  const openTextEditorAt = useCallback(
-    (pt: Point) => {
-      const tol = Math.max(4, 10 / viewportRef.current.zoom);
-      const hit = hitTestNode(nodes, pt, tol);
-      if (hit && (hit.type === 'shape' || hit.type === 'connector')) {
+  const openEditorForNode = useCallback(
+    (node: DiagramNode): boolean => {
+      if (node.type === 'shape' || node.type === 'connector') {
         const center =
-          hit.type === 'shape'
-            ? boundsCenter(hit.bounds)
+          node.type === 'shape'
+            ? boundsCenter(node.bounds)
             : {
-                x: (hit.start.point.x + hit.end.point.x) / 2,
-                y: (hit.start.point.y + hit.end.point.y) / 2,
+                x: (node.start.point.x + node.end.point.x) / 2,
+                y: (node.start.point.y + node.end.point.y) / 2,
               };
-        onSelectNode(hit.id);
-        setEditing({
-          mode: 'node',
-          id: hit.id,
-          x: center.x,
-          y: center.y,
-          value: hit.label ?? '',
-        });
-      } else if (hit && hit.type === 'text') {
-        onSelectNode(hit.id);
-        setEditing({
-          mode: 'node',
-          id: hit.id,
-          x: hit.position.x,
-          y: hit.position.y,
-          value: hit.text,
-        });
-      } else {
-        setEditing({
-          mode: 'new-text',
-          x: pt.x,
-          y: pt.y,
-          value: '',
-        });
+        onSelectNode(node.id);
+        setEditing({ mode: 'node', id: node.id, x: center.x, y: center.y, value: node.label ?? '' });
+        return true;
       }
+      if (node.type === 'text') {
+        onSelectNode(node.id);
+        setEditing({
+          mode: 'node',
+          id: node.id,
+          x: node.position.x,
+          y: node.position.y,
+          value: node.text,
+        });
+        return true;
+      }
+      return false;
     },
-    [nodes, onSelectNode]
+    [onSelectNode]
   );
+
+  const buildExportSvg = useCallback(() => {
+    const layer = nodesLayerRef.current;
+    const defs = defsRef.current;
+    const content = computeContentBounds(nodesRef.current);
+    if (!layer || !defs || !content) return null;
+    const pad = 32;
+    const x = Math.floor(content.x - pad);
+    const y = Math.floor(content.y - pad);
+    const width = Math.ceil(content.width + pad * 2);
+    const height = Math.ceil(content.height + pad * 2);
+    const clone = layer.cloneNode(true) as SVGGElement;
+    clone.querySelectorAll('[class]').forEach((el) => el.removeAttribute('class'));
+    const serializer = new XMLSerializer();
+    const svg =
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" ` +
+      `viewBox="${x} ${y} ${width} ${height}" font-family="${EXPORT_FONT}">` +
+      `<rect x="${x}" y="${y}" width="${width}" height="${height}" fill="${canvasTheme.background}"/>` +
+      serializer.serializeToString(defs) +
+      serializer.serializeToString(clone) +
+      `</svg>`;
+    return { svg, width, height };
+  }, [canvasTheme.background]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      getVisibleWorldBounds,
+      zoomToFit,
+      buildExportSvg,
+      editLabel: (id: string) => {
+        const node = nodesRef.current.find((n) => n.id === id);
+        if (node) openEditorForNode(node);
+      },
+    }),
+    [getVisibleWorldBounds, zoomToFit, buildExportSvg, openEditorForNode]
+  );
+
+  const cancelGesture = () => {
+    isErasingRef.current = false;
+    lastErasePtRef.current = null;
+    erasedThisDragRef.current.clear();
+    if (strokeRef.current) endStroke();
+    setPanState(null);
+    setDragState(null);
+    setGuides([]);
+    setMarquee(null);
+    setResizeState(null);
+    setHoverCursor(null);
+  };
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     const isMiddleButton = e.button === 1;
     if (!isMiddleButton && e.button !== 0 && e.pointerType === 'mouse') return;
     wasEditingOnDownRef.current = editing !== null;
     if (editing) return;
+    stopViewAnimation();
+
+    if (e.pointerType === 'touch') {
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointersRef.current.size === 2) {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        cancelGesture();
+        const [a, b] = [...pointersRef.current.values()];
+        pinchRef.current = {
+          startDist: Math.max(1, Math.hypot(b.x - a.x, b.y - a.y)),
+          startMid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+          startViewport: viewportRef.current,
+        };
+        return;
+      }
+      if (pointersRef.current.size > 2) return;
+    }
 
     if (isMiddleButton || spacePressedRef.current) {
       e.preventDefault();
@@ -631,14 +1156,17 @@ export function DrawingBoard({
         flushPendingStrokes();
       }
 
-      setActiveStroke([pt]);
+      // A new stroke starts a new object: drop the old selection so Enter can never
+      // relabel the previous shape while this one is still being recognized.
+      if (selectedIds.length > 0) onSelectNode(null);
+      beginStroke(pt);
       onStatusChange('Drawing...');
       return;
     }
 
     if (tool === 'ink') {
       e.currentTarget.setPointerCapture(e.pointerId);
-      setActiveStroke([pt]);
+      beginStroke(pt);
       onStatusChange('Drawing ink...');
       return;
     }
@@ -660,7 +1188,7 @@ export function DrawingBoard({
 
     if (tool === 'select') {
       const zoom = viewportRef.current.zoom;
-      const handleHitRadius = 11 / zoom;
+      const handleHitRadius = (e.pointerType === 'touch' ? 18 : 11) / zoom;
 
       // Priority 1: Resize handle of currently selected node
       if (selectedId) {
@@ -708,25 +1236,70 @@ export function DrawingBoard({
 
       const tol = Math.max(4, 10 / zoom);
       const hit = hitTestNode(nodes, pt, tol);
-      if (hit) {
-        onSelectNode(hit.id);
-        e.currentTarget.setPointerCapture(e.pointerId);
-        setDragState({ id: hit.id, startPt: pt, dx: 0, dy: 0 });
+      e.currentTarget.setPointerCapture(e.pointerId);
+      const additive = e.shiftKey || e.metaKey || e.ctrlKey;
+      if (hit && additive) {
+        // Shift/Ctrl/Cmd-click adds or removes one node from the selection
+        onSelectNodes(
+          selectedIds.includes(hit.id)
+            ? selectedIds.filter((id) => id !== hit.id)
+            : [...selectedIds, hit.id]
+        );
+        setHoverId(null);
+      } else if (hit) {
+        const inGroup = selectedIds.length > 1 && selectedIds.includes(hit.id);
+        const ids = inGroup ? selectedIds : [hit.id];
+        if (!inGroup) onSelectNode(hit.id);
+        setHoverId(null);
+        const moving = inGroup ? nodes.filter((n) => ids.includes(n.id)) : [hit];
+        setDragState({
+          id: hit.id,
+          ids,
+          collapseOnTap: inGroup,
+          startPt: pt,
+          startBounds: computeContentBounds(moving) ?? getNodeBounds(hit),
+          snappable: moving.some((n) => n.type !== 'connector'),
+          dx: 0,
+          dy: 0,
+        });
       } else {
-        e.currentTarget.setPointerCapture(e.pointerId);
-        setPanState({
-          startClientX: e.clientX,
-          startClientY: e.clientY,
-          startPanX: viewportRef.current.panX,
-          startPanY: viewportRef.current.panY,
+        // Dragging on empty canvas draws a selection box (Space or two fingers pan)
+        marqueeKeyRef.current = '';
+        setMarquee({
+          start: pt,
+          current: pt,
+          startClient: { x: e.clientX, y: e.clientY },
+          base: additive ? selectedIds : [],
           moved: false,
-          clearOnTap: true,
         });
       }
     }
   };
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.pointerType === 'touch' && pointersRef.current.has(e.pointerId)) {
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const pinch = pinchRef.current;
+      if (pinch && pointersRef.current.size >= 2) {
+        const svg = svgRef.current;
+        if (!svg) return;
+        const rect = svg.getBoundingClientRect();
+        const [a, b] = [...pointersRef.current.values()];
+        const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+        const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        const start = pinch.startViewport;
+        const zoom = clampZoom(start.zoom * (dist / pinch.startDist));
+        const worldX = (pinch.startMid.x - rect.left - start.panX) / start.zoom;
+        const worldY = (pinch.startMid.y - rect.top - start.panY) / start.zoom;
+        setViewport({
+          zoom,
+          panX: mid.x - rect.left - worldX * zoom,
+          panY: mid.y - rect.top - worldY * zoom,
+        });
+        return;
+      }
+    }
+
     if (panState) {
       const dx = e.clientX - panState.startClientX;
       const dy = e.clientY - panState.startClientY;
@@ -742,16 +1315,20 @@ export function DrawingBoard({
       return;
     }
 
-    const pt = getBoardPoint(e);
-
-    if ((tool === 'pen' || tool === 'ink') && activeStroke) {
-      const last = activeStroke[activeStroke.length - 1];
-      const minStep = Math.max(0.5, 2 / viewportRef.current.zoom);
-      if (!last || distance(last, pt) >= minStep) {
-        setActiveStroke((prev) => (prev ? [...prev, pt] : [pt]));
+    if ((tool === 'pen' || tool === 'ink') && strokeRef.current) {
+      // Coalesced events recover the samples the browser merged between frames
+      const coalesced = e.nativeEvent.getCoalescedEvents?.() ?? [];
+      if (coalesced.length > 0) {
+        for (const sample of coalesced) {
+          extendStroke(clientToBoard(sample.clientX, sample.clientY));
+        }
+      } else {
+        extendStroke(getBoardPoint(e));
       }
       return;
     }
+
+    const pt = getBoardPoint(e);
 
     if (tool === 'erase' && isErasingRef.current) {
       const prev = lastErasePtRef.current ?? pt;
@@ -778,45 +1355,88 @@ export function DrawingBoard({
       return;
     }
 
-    if (tool === 'select' && dragState) {
-      setDragState((prev) =>
-        prev
-          ? {
-              ...prev,
-              dx: pt.x - prev.startPt.x,
-              dy: pt.y - prev.startPt.y,
-            }
-          : null
-      );
+    if (tool === 'select' && marquee) {
+      const moved =
+        marquee.moved ||
+        Math.hypot(e.clientX - marquee.startClient.x, e.clientY - marquee.startClient.y) > 4;
+      setMarquee({ ...marquee, current: pt, moved });
+      if (moved) {
+        const hits = nodesInRect(nodes, rectFromPoints(marquee.start, pt));
+        const next = [...marquee.base, ...hits.filter((id) => !marquee.base.includes(id))];
+        const key = next.join('|');
+        if (key !== marqueeKeyRef.current) {
+          marqueeKeyRef.current = key;
+          onSelectNodes(next);
+        }
+      }
       return;
     }
 
-    if (tool === 'select' && selectedId) {
-      const zoom = viewportRef.current.zoom;
-      const handleHitRadius = 11 / zoom;
-      const selectedNode = nodes.find((n) => n.id === selectedId);
-      if (selectedNode && (selectedNode.type === 'shape' || selectedNode.type === 'ink')) {
-        const pad = 5 / zoom;
-        const matched = getBoxHandles(selectedNode.bounds, pad).find(
-          (h) => distance(pt, { x: h.x, y: h.y }) <= handleHitRadius
-        );
-        setHoverCursor(matched ? matched.cursor : null);
-      } else if (selectedNode && selectedNode.type === 'connector') {
-        const nearEnd =
-          distance(pt, selectedNode.start.point) <= handleHitRadius ||
-          distance(pt, selectedNode.end.point) <= handleHitRadius;
-        setHoverCursor(nearEnd ? 'grab' : null);
-      } else {
-        setHoverCursor(null);
+    if (tool === 'select' && dragState) {
+      let dx = pt.x - dragState.startPt.x;
+      let dy = pt.y - dragState.startPt.y;
+      let nextGuides: SnapGuide[] = [];
+      // Alignment snapping against other shapes; hold Alt to move freely
+      if (dragState.snappable && !e.altKey && Math.hypot(dx, dy) > 2) {
+        const moving: Bounds = {
+          ...dragState.startBounds,
+          x: dragState.startBounds.x + dx,
+          y: dragState.startBounds.y + dy,
+        };
+        const others = nodes
+          .filter((n): n is ShapeNode => n.type === 'shape' && !dragState.ids.includes(n.id))
+          .map((n) => n.bounds);
+        const snap = computeDragSnap(moving, others, 6 / viewportRef.current.zoom);
+        dx += snap.dx;
+        dy += snap.dy;
+        nextGuides = snap.guides;
       }
-    } else if (hoverCursor) {
-      setHoverCursor(null);
+      setDragState({ ...dragState, dx, dy });
+      setGuides(nextGuides);
+      return;
+    }
+
+    if (e.pointerType === 'touch') return;
+
+    // Hover feedback: resize cursors on the selection, outline on whatever is under the pointer
+    if (tool === 'select' || tool === 'erase') {
+      const zoom = viewportRef.current.zoom;
+      let cursor: string | null = null;
+      if (tool === 'select' && selectedId) {
+        const handleHitRadius = 11 / zoom;
+        const selectedNode = nodes.find((n) => n.id === selectedId);
+        if (selectedNode && (selectedNode.type === 'shape' || selectedNode.type === 'ink')) {
+          const matched = getBoxHandles(selectedNode.bounds, 5 / zoom).find(
+            (h) => distance(pt, { x: h.x, y: h.y }) <= handleHitRadius
+          );
+          cursor = matched ? matched.cursor : null;
+        } else if (selectedNode && selectedNode.type === 'connector') {
+          const nearEnd =
+            distance(pt, selectedNode.start.point) <= handleHitRadius ||
+            distance(pt, selectedNode.end.point) <= handleHitRadius;
+          cursor = nearEnd ? 'grab' : null;
+        }
+      }
+      const hit = cursor ? undefined : hitTestNode(nodes, pt, Math.max(4, 10 / zoom));
+      if (!cursor && hit && tool === 'select') cursor = 'move';
+      if (!cursor && tool === 'select') cursor = 'crosshair';
+      if (cursor !== hoverCursor) setHoverCursor(cursor);
+      const nextHoverId = hit ? hit.id : null;
+      if (nextHoverId !== hoverId) setHoverId(nextHoverId);
     }
   };
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+
+    if (e.pointerType === 'touch') {
+      pointersRef.current.delete(e.pointerId);
+      if (pinchRef.current) {
+        if (pointersRef.current.size < 2) pinchRef.current = null;
+        return;
+      }
     }
 
     if (panState) {
@@ -831,18 +1451,22 @@ export function DrawingBoard({
       isErasingRef.current = false;
       lastErasePtRef.current = null;
       erasedThisDragRef.current.clear();
+      setHoverId(null);
       return;
     }
 
     if (tool === 'text' && !editing && !wasEditingOnDownRef.current) {
-      openTextEditorAt(getBoardPoint(e));
+      const pt = getBoardPoint(e);
+      const hit = hitTestNode(nodes, pt, Math.max(4, 10 / viewportRef.current.zoom));
+      if (!hit || !openEditorForNode(hit)) {
+        setEditing({ mode: 'new-text', x: pt.x, y: pt.y, value: '' });
+      }
       return;
     }
 
-    if (tool === 'ink' && activeStroke) {
-      const finishedStroke = activeStroke;
-      setActiveStroke(null);
-      if (finishedStroke.length >= 2) {
+    if (tool === 'ink' && strokeRef.current) {
+      const finishedStroke = endStroke();
+      if (finishedStroke && finishedStroke.length >= 2) {
         onAddInk([finishedStroke], activeColor);
         onStatusChange('Added freehand ink');
       } else {
@@ -851,11 +1475,10 @@ export function DrawingBoard({
       return;
     }
 
-    if (tool === 'pen' && activeStroke) {
-      const finishedStroke = activeStroke;
-      setActiveStroke(null);
+    if (tool === 'pen' && strokeRef.current) {
+      const finishedStroke = endStroke();
 
-      if (finishedStroke.length < 2) {
+      if (!finishedStroke || finishedStroke.length < 2) {
         if (pendingRef.current.length === 0) {
           onStatusChange('Ready to draw');
         }
@@ -868,7 +1491,9 @@ export function DrawingBoard({
         setPendingStrokes([]);
         const res = recognizeStrokeGroup(nextGroup, activeColor);
         onCommitRecognition(res, nextGroup);
-        onStatusChange(res.type === 'shape' ? `Recognized ${res.kind}` : 'Ready to draw');
+        onStatusChange(
+          res.type === 'shape' ? `Recognized ${res.kind} · Enter to label` : 'Ready to draw'
+        );
         return;
       }
 
@@ -907,12 +1532,33 @@ export function DrawingBoard({
       return;
     }
 
+    if (tool === 'select' && marquee) {
+      if (!marquee.moved) {
+        if (marquee.base.length === 0) onSelectNode(null);
+      } else {
+        const count = nodesInRect(nodes, rectFromPoints(marquee.start, marquee.current)).length;
+        if (count > 0) {
+          onStatusChange(`Selected ${count} object${count === 1 ? '' : 's'}`);
+        }
+      }
+      setMarquee(null);
+      return;
+    }
+
     if (tool === 'select' && dragState) {
       if (Math.abs(dragState.dx) > 1 || Math.abs(dragState.dy) > 1) {
-        onMoveNode(dragState.id, dragState.dx, dragState.dy);
-        onStatusChange('Moved object');
+        if (dragState.ids.length > 1) {
+          onMoveNodes(dragState.ids, dragState.dx, dragState.dy);
+          onStatusChange(`Moved ${dragState.ids.length} objects`);
+        } else {
+          onMoveNode(dragState.id, dragState.dx, dragState.dy);
+          onStatusChange('Moved object');
+        }
+      } else if (dragState.collapseOnTap) {
+        onSelectNode(dragState.id);
       }
       setDragState(null);
+      setGuides([]);
     }
   };
 
@@ -920,49 +1566,18 @@ export function DrawingBoard({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    isErasingRef.current = false;
-    lastErasePtRef.current = null;
-    erasedThisDragRef.current.clear();
-    setPanState(null);
-    setActiveStroke(null);
-    setDragState(null);
-    setResizeState(null);
-    setHoverCursor(null);
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size < 2) pinchRef.current = null;
+    cancelGesture();
     onStatusChange('Ready to draw');
   };
 
   const handleDoubleClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (tool === 'pen' || tool === 'ink' || tool === 'erase') return;
     const pt = getBoardPoint(e);
     const tol = Math.max(4, 10 / viewportRef.current.zoom);
     const hit = hitTestNode(nodes, pt, tol);
-    if (!hit) return;
-
-    if (hit.type === 'shape' || hit.type === 'connector') {
-      const center =
-        hit.type === 'shape'
-          ? boundsCenter(hit.bounds)
-          : {
-              x: (hit.start.point.x + hit.end.point.x) / 2,
-              y: (hit.start.point.y + hit.end.point.y) / 2,
-            };
-      onSelectNode(hit.id);
-      setEditing({
-        mode: 'node',
-        id: hit.id,
-        x: center.x,
-        y: center.y,
-        value: hit.label ?? '',
-      });
-    } else if (hit.type === 'text') {
-      onSelectNode(hit.id);
-      setEditing({
-        mode: 'node',
-        id: hit.id,
-        x: hit.position.x,
-        y: hit.position.y,
-        value: hit.text,
-      });
-    }
+    if (hit) openEditorForNode(hit);
   };
 
   const commitInlineEdit = () => {
@@ -975,8 +1590,7 @@ export function DrawingBoard({
     setEditing(null);
   };
 
-  const isEmpty =
-    nodes.length === 0 && !activeStroke && pendingStrokes.length === 0 && !editing;
+  const isEmpty = nodes.length === 0 && !isDrawing && pendingStrokes.length === 0 && !editing;
   const cursorStyle = panState
     ? 'grabbing'
     : spacePressed
@@ -993,9 +1607,11 @@ export function DrawingBoard({
               ? 'text'
               : dragState
                 ? 'grabbing'
-                : hoverCursor ?? 'default';
+                : marquee
+                  ? 'crosshair'
+                  : hoverCursor ?? 'default';
 
-  // Apply live resize preview across target node and bound connectors
+  // Live preview of the current drag or resize, including bound connectors
   let displayNodes = nodes;
   if (resizeState) {
     if (resizeState.kind === 'box') {
@@ -1018,6 +1634,17 @@ export function DrawingBoard({
           : { ...n, end: { point: resizeState.currentPoint } };
       });
     }
+  } else if (dragState && dragState.ids.length > 1 && (dragState.dx !== 0 || dragState.dy !== 0)) {
+    displayNodes = translateNodes(nodes, new Set(dragState.ids), dragState.dx, dragState.dy);
+  } else if (dragState && (dragState.dx !== 0 || dragState.dy !== 0)) {
+    const target = nodes.find((n) => n.id === dragState.id);
+    if (target) {
+      const moved = translateNode(target, dragState.dx, dragState.dy);
+      displayNodes = nodes.map((n) => (n.id === target.id ? moved : n));
+      if (moved.type === 'shape') {
+        displayNodes = updateBoundConnectors(displayNodes, moved);
+      }
+    }
   }
 
   // Adaptive infinite grid spacing: keeps dot spacing crisp even at extreme zoom-out
@@ -1025,29 +1652,68 @@ export function DrawingBoard({
   while (gridStep < 14) gridStep *= 2;
   while (gridStep > 44) gridStep /= 2;
 
-  const isDefaultViewport =
-    Math.abs(viewport.zoom - 1) < 0.001 &&
-    Math.abs(viewport.panX) < 1 &&
-    Math.abs(viewport.panY) < 1;
+  const zoom = viewport.zoom;
+  const selectedDisplayNode = selectedId
+    ? displayNodes.find((n) => n.id === selectedId)
+    : undefined;
+  const selectedDisplayNodes =
+    selectedIds.length > 1 ? displayNodes.filter((n) => selectedIds.includes(n.id)) : [];
+  const groupBounds =
+    selectedDisplayNodes.length > 1 ? computeContentBounds(selectedDisplayNodes) : null;
+  const marqueeRect = marquee?.moved ? rectFromPoints(marquee.start, marquee.current) : null;
 
-  const selectedDisplayNode =
-    tool === 'select' && selectedId
-      ? displayNodes.find((n) => n.id === selectedId)
+  // Screen position for the contextual selection bar: above the selection, or below it
+  // when there is no room under the floating toolbar.
+  let selectionAnchor: { left: number; top: number; below: boolean } | null = null;
+  const anchorBounds =
+    groupBounds ?? (selectedDisplayNode ? getNodeBounds(selectedDisplayNode) : null);
+  const boardEl = svgRef.current;
+  if (
+    selectionOverlay &&
+    anchorBounds &&
+    boardEl &&
+    !dragState &&
+    !resizeState &&
+    !marquee &&
+    !panState &&
+    !editing &&
+    !isDrawing &&
+    pendingStrokes.length === 0
+  ) {
+    const w = boardEl.clientWidth;
+    const h = boardEl.clientHeight;
+    const cx = (anchorBounds.x + anchorBounds.width / 2) * zoom + viewport.panX;
+    const topY = anchorBounds.y * zoom + viewport.panY;
+    const bottomY = (anchorBounds.y + anchorBounds.height) * zoom + viewport.panY;
+    const below = topY < 118;
+    const top = below ? bottomY + 16 : topY - 16;
+    if (cx > 0 && cx < w && top > 60 && top < h - 150) {
+      selectionAnchor = { left: clamp(cx, Math.min(150, w / 2), Math.max(w / 2, w - 150)), top, below };
+    }
+  }
+
+  const hoverNode =
+    hoverId && !selectedIds.includes(hoverId) && !dragState && !resizeState && !marquee
+      ? displayNodes.find((n) => n.id === hoverId)
       : undefined;
-  const handleSize = 8 / viewport.zoom;
-  const handlePad = 5 / viewport.zoom;
-  const handleStroke = 1.5 / viewport.zoom;
+  const showHandles = tool === 'select' && selectedDisplayNode && !dragState;
+  const handleSize = 9 / zoom;
+  const handlePad = 5 / zoom;
+  const handleStroke = 1.5 / zoom;
+  const activeStroke = palettes[activeColor].stroke;
+
+  const floatBtn =
+    'inline-flex items-center justify-center w-9 h-9 text-ink-2 hover:bg-surface-2 disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-2 focus-visible:outline-accent transition-colors';
 
   return (
     <div
-      ref={containerRef}
       style={{
-        backgroundColor: '#ffffff',
-        backgroundImage: 'radial-gradient(circle, #dce4ed 0.9px, transparent 1px)',
+        backgroundColor: 'var(--canvas)',
+        backgroundImage: 'radial-gradient(circle, var(--grid) 1px, transparent 1.2px)',
         backgroundSize: `${gridStep}px ${gridStep}px`,
         backgroundPosition: `${viewport.panX}px ${viewport.panY}px`,
       }}
-      className="relative flex-1 min-h-[260px] overflow-hidden select-none"
+      className="relative flex-1 min-h-0 overflow-hidden select-none"
     >
       <svg
         ref={svgRef}
@@ -1055,13 +1721,16 @@ export function DrawingBoard({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
+        onPointerLeave={() => {
+          if (hoverId) setHoverId(null);
+        }}
         onDoubleClick={handleDoubleClick}
         aria-label="Sketch2Flow drawing canvas"
         style={{ cursor: cursorStyle }}
-        className="w-full h-full block touch-none"
+        className="absolute inset-0 w-full h-full block touch-none"
       >
-        <defs>
-          {(Object.keys(PALETTE_STYLES) as PaletteColor[]).map((c) => (
+        <defs ref={defsRef}>
+          {(Object.keys(palettes) as PaletteColor[]).map((c) => (
             <React.Fragment key={c}>
               <marker
                 id={`arrow-end-${c}`}
@@ -1074,7 +1743,7 @@ export function DrawingBoard({
                 <path
                   d="M 1.5 1.5 L 8.5 5 L 1.5 8.5"
                   fill="none"
-                  stroke={PALETTE_STYLES[c].stroke}
+                  stroke={palettes[c].stroke}
                   strokeWidth="1.6"
                   strokeLinecap="round"
                   strokeLinejoin="round"
@@ -1091,7 +1760,7 @@ export function DrawingBoard({
                 <path
                   d="M 8.5 1.5 L 1.5 5 L 8.5 8.5"
                   fill="none"
-                  stroke={PALETTE_STYLES[c].stroke}
+                  stroke={palettes[c].stroke}
                   strokeWidth="1.6"
                   strokeLinecap="round"
                   strokeLinejoin="round"
@@ -1101,217 +1770,170 @@ export function DrawingBoard({
           ))}
         </defs>
 
-        <g transform={`translate(${viewport.panX}, ${viewport.panY}) scale(${viewport.zoom})`}>
-          {displayNodes.map((node) => {
-            const isSelected = node.id === selectedId;
-            const offset =
-              dragState && dragState.id === node.id
-                ? `translate(${dragState.dx}, ${dragState.dy})`
-                : undefined;
+        <g transform={`translate(${viewport.panX}, ${viewport.panY}) scale(${zoom})`}>
+          <NodesLayer
+            ref={nodesLayerRef}
+            nodes={displayNodes}
+            palettes={palettes}
+            canvasTheme={canvasTheme}
+            freshIds={freshIds}
+          />
 
-            if (node.type === 'shape') {
-              return (
-                <g key={node.id} transform={offset}>
-                  {renderShapeSvg(node, isSelected)}
-                </g>
-              );
-            }
+          {/* Interaction overlays (never exported) */}
+          <g className="pointer-events-none">
+            {hoverNode && (
+              <NodeOutline
+                node={hoverNode}
+                zoom={zoom}
+                color={tool === 'erase' ? 'var(--danger)' : 'var(--accent)'}
+                widthPx={tool === 'erase' ? 2 : 1.25}
+              />
+            )}
 
-            if (node.type === 'connector') {
-              const p = PALETTE_STYLES[node.color];
-              const dir: ArrowDirection = node.direction;
-              const markerEnd =
-                dir === 'single' || dir === 'double' ? `url(#arrow-end-${node.color})` : undefined;
-              const markerStart =
-                dir === 'double' ? `url(#arrow-start-${node.color})` : undefined;
-              const mx = (node.start.point.x + node.end.point.x) / 2;
-              const my = (node.start.point.y + node.end.point.y) / 2;
+            {highlightIds.map((id) => {
+              const node = displayNodes.find((n) => n.id === id);
+              return node ? (
+                <NodeOutline
+                  key={`ai-${id}`}
+                  node={node}
+                  zoom={zoom}
+                  color="var(--ai)"
+                  widthPx={3}
+                  className="ai-glow"
+                />
+              ) : null;
+            })}
 
-              return (
-                <g key={node.id} transform={offset}>
-                  <line
-                    x1={node.start.point.x}
-                    y1={node.start.point.y}
-                    x2={node.end.point.x}
-                    y2={node.end.point.y}
-                    stroke={p.stroke}
-                    strokeWidth={isSelected ? 2.8 : 2}
-                    strokeLinecap="round"
-                    markerEnd={markerEnd}
-                    markerStart={markerStart}
-                  />
-                  {isSelected && (
-                    <line
-                      x1={node.start.point.x}
-                      y1={node.start.point.y}
-                      x2={node.end.point.x}
-                      y2={node.end.point.y}
-                      stroke="#2563eb"
-                      strokeWidth={6}
-                      strokeOpacity={0.22}
-                      strokeLinecap="round"
-                    />
-                  )}
-                  {node.label && (
-                    <g>
-                      <rect
-                        x={mx - Math.max(24, node.label.length * 3.8 + 8)}
-                        y={my - 11}
-                        width={Math.max(48, node.label.length * 7.6 + 16)}
-                        height={20}
-                        rx={4}
-                        fill="#ffffff"
-                        stroke="#e2e8f0"
-                      />
-                      <text
-                        x={mx}
-                        y={my + 3}
-                        textAnchor="middle"
-                        fontSize={12}
-                        fill="#475569"
-                        className="select-none pointer-events-none"
-                      >
-                        {node.label}
-                      </text>
-                    </g>
-                  )}
-                </g>
-              );
-            }
+            {selectedDisplayNode && (
+              <NodeOutline
+                node={selectedDisplayNode}
+                zoom={zoom}
+                color="var(--accent)"
+                dashed={!showHandles}
+              />
+            )}
 
-            if (node.type === 'ink') {
-              const p = PALETTE_STYLES[node.color];
-              return (
-                <g key={node.id} transform={offset}>
-                  {node.strokes.map((st, idx) => (
-                    <path
-                      key={idx}
-                      d={pointsToSvgPath(st)}
-                      fill="none"
-                      stroke={p.stroke}
-                      strokeWidth={2}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  ))}
-                  {isSelected && (
-                    <rect
-                      x={node.bounds.x - 5}
-                      y={node.bounds.y - 5}
-                      width={node.bounds.width + 10}
-                      height={node.bounds.height + 10}
-                      rx={6}
-                      fill="none"
-                      stroke="#2563eb"
-                      strokeWidth={1.5}
-                      strokeDasharray="4 3"
-                    />
-                  )}
-                </g>
-              );
-            }
+            {selectedDisplayNodes.map((node) => (
+              <NodeOutline key={`sel-${node.id}`} node={node} zoom={zoom} color="var(--accent)" />
+            ))}
+            {groupBounds && (
+              <rect
+                x={groupBounds.x - 12 / zoom}
+                y={groupBounds.y - 12 / zoom}
+                width={groupBounds.width + 24 / zoom}
+                height={groupBounds.height + 24 / zoom}
+                rx={10 / zoom}
+                fill="var(--accent)"
+                fillOpacity={0.04}
+                stroke="var(--accent)"
+                strokeWidth={1.25 / zoom}
+                strokeDasharray={`${6 / zoom} ${5 / zoom}`}
+              />
+            )}
+            {marqueeRect && (
+              <rect
+                x={marqueeRect.x}
+                y={marqueeRect.y}
+                width={marqueeRect.width}
+                height={marqueeRect.height}
+                rx={3 / zoom}
+                fill="var(--accent)"
+                fillOpacity={0.1}
+                stroke="var(--accent)"
+                strokeWidth={1.25 / zoom}
+              />
+            )}
 
-            if (node.type === 'text') {
-              const p = PALETTE_STYLES[node.color];
-              return (
-                <g key={node.id} transform={offset}>
-                  <text
-                    x={node.position.x}
-                    y={node.position.y}
-                    textAnchor="middle"
-                    fontSize={15}
-                    fontWeight={500}
-                    fill={p.stroke}
-                    className="select-none"
-                  >
-                    {node.text}
-                  </text>
-                  {isSelected && (
-                    <circle
-                      cx={node.position.x}
-                      cy={node.position.y - 5}
-                      r={4}
-                      fill="#2563eb"
-                    />
-                  )}
-                </g>
-              );
-            }
+            {guides.map((g, idx) =>
+              g.axis === 'x' ? (
+                <line
+                  key={idx}
+                  x1={g.position}
+                  x2={g.position}
+                  y1={g.from - 12 / zoom}
+                  y2={g.to + 12 / zoom}
+                  stroke="#ec4899"
+                  strokeWidth={1 / zoom}
+                />
+              ) : (
+                <line
+                  key={idx}
+                  y1={g.position}
+                  y2={g.position}
+                  x1={g.from - 12 / zoom}
+                  x2={g.to + 12 / zoom}
+                  stroke="#ec4899"
+                  strokeWidth={1 / zoom}
+                />
+              )
+            )}
 
-            return null;
-          })}
+            {showHandles &&
+              (selectedDisplayNode.type === 'shape' || selectedDisplayNode.type === 'ink') &&
+              getBoxHandles(selectedDisplayNode.bounds, handlePad).map((h) => (
+                <rect
+                  key={h.handle}
+                  x={h.x - handleSize / 2}
+                  y={h.y - handleSize / 2}
+                  width={handleSize}
+                  height={handleSize}
+                  rx={2 / zoom}
+                  fill="var(--surface)"
+                  stroke="var(--accent)"
+                  strokeWidth={handleStroke}
+                />
+              ))}
+            {showHandles && selectedDisplayNode.type === 'connector' && (
+              <>
+                <circle
+                  cx={selectedDisplayNode.start.point.x}
+                  cy={selectedDisplayNode.start.point.y}
+                  r={handleSize * 0.6}
+                  fill="var(--surface)"
+                  stroke="var(--accent)"
+                  strokeWidth={handleStroke}
+                />
+                <circle
+                  cx={selectedDisplayNode.end.point.x}
+                  cy={selectedDisplayNode.end.point.y}
+                  r={handleSize * 0.6}
+                  fill="var(--surface)"
+                  stroke="var(--accent)"
+                  strokeWidth={handleStroke}
+                />
+              </>
+            )}
 
-          {/* Resize handles overlay when an element is selected in Select mode */}
-          {selectedDisplayNode && !dragState && (
-            <g className="pointer-events-none">
-              {(selectedDisplayNode.type === 'shape' || selectedDisplayNode.type === 'ink') &&
-                getBoxHandles(selectedDisplayNode.bounds, handlePad).map((h) => (
-                  <rect
-                    key={h.handle}
-                    x={h.x - handleSize / 2}
-                    y={h.y - handleSize / 2}
-                    width={handleSize}
-                    height={handleSize}
-                    rx={1.5 / viewport.zoom}
-                    fill="#ffffff"
-                    stroke="#2563eb"
-                    strokeWidth={handleStroke}
-                  />
-                ))}
-              {selectedDisplayNode.type === 'connector' && (
-                <>
-                  <circle
-                    cx={selectedDisplayNode.start.point.x}
-                    cy={selectedDisplayNode.start.point.y}
-                    r={handleSize * 0.6}
-                    fill="#ffffff"
-                    stroke="#2563eb"
-                    strokeWidth={handleStroke}
-                  />
-                  <circle
-                    cx={selectedDisplayNode.end.point.x}
-                    cy={selectedDisplayNode.end.point.y}
-                    r={handleSize * 0.6}
-                    fill="#ffffff"
-                    stroke="#2563eb"
-                    strokeWidth={handleStroke}
-                  />
-                </>
-              )}
-            </g>
-          )}
+            {/* Pending multi-stroke ink awaiting recognition */}
+            {pendingStrokes.map((st, idx) => (
+              <path
+                key={`pending-${idx}`}
+                d={strokeToSmoothPath(st)}
+                fill="none"
+                stroke={activeStroke}
+                strokeWidth={2.4}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeOpacity={0.85}
+              />
+            ))}
 
-          {/* Pending multi-stroke ink */}
-          {pendingStrokes.map((st, idx) => (
+            {/* Live stroke: its path data is written imperatively while drawing */}
             <path
-              key={`pending-${idx}`}
-              d={pointsToSvgPath(st)}
+              ref={activePathRef}
               fill="none"
-              stroke={PALETTE_STYLES[activeColor].stroke}
-              strokeWidth={2.2}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeOpacity={0.85}
-            />
-          ))}
-
-          {/* Live active stroke */}
-          {activeStroke && (
-            <path
-              d={pointsToSvgPath(activeStroke)}
-              fill="none"
-              stroke={PALETTE_STYLES[activeColor].stroke}
-              strokeWidth={2.2}
+              stroke={activeStroke}
+              strokeWidth={2.4}
               strokeLinecap="round"
               strokeLinejoin="round"
             />
-          )}
+          </g>
         </g>
       </svg>
 
       {/* Empty state */}
       {isEmpty && (
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
+        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 pb-16 text-center">
           <svg
             viewBox="0 0 180 90"
             fill="none"
@@ -1320,15 +1942,27 @@ export function DrawingBoard({
             className="w-44 h-[88px] mb-2"
             aria-hidden="true"
           >
-            <path d="M12 22Q38 14 66 20L64 67Q38 63 10 70Z" stroke="#94a3b8" />
-            <path d="M80 44h22m-6-6 6 6-6 6" stroke="#64748b" />
-            <rect x="115" y="20" width="54" height="48" rx="4" stroke="#2563eb" fill="#dbeafe" />
+            <path d="M12 22Q38 14 66 20L64 67Q38 63 10 70Z" stroke="var(--muted)" />
+            <path d="M80 44h22m-6-6 6 6-6 6" stroke="var(--muted)" />
+            <rect
+              x="115"
+              y="20"
+              width="54"
+              height="48"
+              rx="5"
+              stroke={palettes.blue.stroke}
+              fill={palettes.blue.fill}
+            />
           </svg>
-          <h2 className="text-lg md:text-[19px] font-bold text-[#334155] mb-1">
+          <h2 className="text-lg md:text-xl font-bold text-ink mb-1">
             Draw a shape or arrow anywhere.
           </h2>
-          <p className="text-xs md:text-[13px] text-[#64748b] max-w-[300px]">
-            We&apos;ll straighten it for you. One pen is all you need.
+          <p className="text-[13px] text-muted max-w-[340px]">
+            It snaps into a clean diagram. Press{' '}
+            <kbd className="font-mono-tabular text-[11px] px-1.5 py-0.5 rounded border border-line-strong bg-surface text-ink-2">
+              /
+            </kbd>{' '}
+            to ask the on-device AI, and everything autosaves in this browser.
           </p>
         </div>
       )}
@@ -1337,8 +1971,8 @@ export function DrawingBoard({
       {editing && (
         <div
           style={{
-            left: `${Math.max(96, editing.x * viewport.zoom + viewport.panX)}px`,
-            top: `${Math.max(28, editing.y * viewport.zoom + viewport.panY)}px`,
+            left: `${Math.max(96, editing.x * zoom + viewport.panX)}px`,
+            top: `${Math.max(28, editing.y * zoom + viewport.panY)}px`,
             transform: 'translate(-50%, -50%)',
           }}
           onPointerDown={(e) => e.stopPropagation()}
@@ -1351,9 +1985,11 @@ export function DrawingBoard({
             type="text"
             value={editing.value}
             maxLength={48}
-            placeholder="Type text..."
+            placeholder="Type a label..."
             aria-label="Edit label"
-            onChange={(e) => setEditing((prev) => (prev ? { ...prev, value: e.target.value } : null))}
+            onChange={(e) =>
+              setEditing((prev) => (prev ? { ...prev, value: e.target.value } : null))
+            }
             onBlur={commitInlineEdit}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
@@ -1364,74 +2000,95 @@ export function DrawingBoard({
                 setEditing(null);
               }
             }}
-            className="w-44 px-2.5 py-1.5 text-sm text-center bg-white border border-[#2563eb] rounded-md shadow-md text-[#1e293b] focus:outline-none"
+            className="w-48 px-2.5 py-1.5 text-sm font-medium text-center bg-surface border-2 border-accent rounded-lg shadow-float text-ink placeholder:text-muted focus:outline-none"
           />
-          <span className="text-[10px] text-[#64748b] bg-white/95 px-1.5 py-0.5 rounded border border-[#e2e8f0]">
+          <span className="text-[10px] text-muted bg-surface px-1.5 py-0.5 rounded border border-line">
             Enter to apply · Esc to cancel
           </span>
         </div>
       )}
 
-      {/* Bottom-left Excalidraw-style zoom bar + tool hint */}
-      <div className="absolute left-3 md:left-5 bottom-3 z-10 flex items-center gap-2">
+      {selectionAnchor && (
         <div
-          role="group"
-          aria-label="Canvas zoom controls"
-          className="inline-flex items-center bg-white/95 border border-[#e2e8f0] rounded-lg shadow-xs overflow-hidden"
+          style={{
+            left: `${selectionAnchor.left}px`,
+            top: `${selectionAnchor.top}px`,
+            transform: selectionAnchor.below ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+          }}
+          className="pointer-events-none absolute z-10 max-w-[calc(100%-16px)]"
         >
-          <button
-            type="button"
-            onClick={() => zoomAtCenter(viewport.zoom / 1.25)}
-            aria-label="Zoom out"
-            title="Zoom out (Ctrl/Cmd+-)"
-            className="inline-flex items-center justify-center w-8 h-8 text-[#475569] hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-[#2563eb] transition-colors"
+          {selectionOverlay}
+        </div>
+      )}
+
+      {topOverlay && (
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex justify-center p-2.5 md:p-3">
+          {topOverlay}
+        </div>
+      )}
+
+      {/* Bottom dock: zoom controls, AI command bar, status */}
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 p-2.5 md:p-3 grid grid-cols-2 lg:grid-cols-[1fr_minmax(0,40rem)_1fr] items-end gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <div
+            role="group"
+            aria-label="Canvas zoom controls"
+            className="pointer-events-auto inline-flex items-center bg-surface border border-line rounded-xl shadow-float overflow-hidden shrink-0"
           >
-            <Minus className="w-3.5 h-3.5" strokeWidth={2} />
-          </button>
-          <button
-            type="button"
-            onClick={handleResetView}
-            aria-label="Reset zoom to 100%"
-            title="Reset zoom and pan (Ctrl/Cmd+0)"
-            className="h-8 px-2 text-[11px] font-medium text-[#334155] hover:bg-slate-100 font-mono-tabular min-w-[46px] text-center border-x border-[#e2e8f0] focus-visible:outline-2 focus-visible:outline-[#2563eb] transition-colors"
-          >
-            {formatZoomPercent(viewport.zoom)}
-          </button>
-          <button
-            type="button"
-            onClick={() => zoomAtCenter(viewport.zoom * 1.25)}
-            disabled={viewport.zoom >= MAX_ZOOM}
-            aria-label="Zoom in"
-            title="Zoom in (Ctrl/Cmd+=)"
-            className="inline-flex items-center justify-center w-8 h-8 text-[#475569] hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-2 focus-visible:outline-[#2563eb] transition-colors"
-          >
-            <Plus className="w-3.5 h-3.5" strokeWidth={2} />
-          </button>
-          {!isDefaultViewport && (
+            <button
+              type="button"
+              onClick={() => zoomAtCenter(zoom / 1.25)}
+              aria-label="Zoom out"
+              title="Zoom out (Ctrl/Cmd -)"
+              className={floatBtn}
+            >
+              <Minus className="w-4 h-4" strokeWidth={2} />
+            </button>
             <button
               type="button"
               onClick={handleResetView}
-              aria-label="Reset view"
-              title="Reset view"
-              className="inline-flex items-center justify-center w-8 h-8 text-[#64748b] hover:bg-slate-100 border-l border-[#e2e8f0] focus-visible:outline-2 focus-visible:outline-[#2563eb] transition-colors"
+              aria-label="Reset zoom to 100%"
+              title="Reset zoom and pan (Ctrl/Cmd 0)"
+              className="h-9 px-2 text-xs font-medium text-ink hover:bg-surface-2 font-mono-tabular min-w-[52px] text-center border-x border-line focus-visible:outline-2 focus-visible:outline-accent transition-colors"
             >
-              <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.85} />
+              {formatZoomPercent(zoom)}
             </button>
-          )}
+            <button
+              type="button"
+              onClick={() => zoomAtCenter(zoom * 1.25)}
+              disabled={zoom >= MAX_ZOOM}
+              aria-label="Zoom in"
+              title="Zoom in (Ctrl/Cmd +)"
+              className={floatBtn}
+            >
+              <Plus className="w-4 h-4" strokeWidth={2} />
+            </button>
+            <button
+              type="button"
+              onClick={zoomToFit}
+              disabled={nodes.length === 0}
+              aria-label="Zoom to fit"
+              title="Zoom to fit everything (Shift 1)"
+              className={`${floatBtn} border-l border-line`}
+            >
+              <Maximize className="w-4 h-4" strokeWidth={1.85} />
+            </button>
+          </div>
         </div>
 
-        {(!isEmpty || tool !== 'pen') && (
-          <div className="pointer-events-none hidden sm:block text-[11px] text-[#64748b] bg-white/95 border border-[#e2e8f0] rounded-md px-2.5 py-1.5">
-            {TOOL_HINTS[tool]}
-          </div>
-        )}
-      </div>
+        <div className="order-last col-span-2 lg:order-none lg:col-span-1 min-w-0">
+          {bottomOverlay}
+        </div>
 
-      <div
-        aria-live="polite"
-        className="pointer-events-none absolute right-3 md:right-5 bottom-3 text-[10px] md:text-[11px] text-[#64748b] bg-white/95 px-2 py-1 rounded-[5px]"
-      >
-        {statusText}
+        <div className="flex justify-end min-w-0">
+          <div
+            aria-live="polite"
+            title={TOOL_HINTS[tool]}
+            className="truncate text-[11px] font-medium text-ink-2 bg-surface border border-line shadow-float px-2.5 py-1.5 rounded-lg"
+          >
+            {statusText}
+          </div>
+        </div>
       </div>
     </div>
   );

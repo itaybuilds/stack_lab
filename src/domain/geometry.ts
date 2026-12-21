@@ -716,3 +716,231 @@ export function scaleInkNode(node: InkNode, nextBounds: Bounds): InkNode {
     strokes: scaledStrokes,
   };
 }
+
+/** Union bounds of every node on the board, or null when the board is empty. */
+export function computeContentBounds(nodes: DiagramNode[]): Bounds | null {
+  if (nodes.length === 0) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const node of nodes) {
+    const b = getNodeBounds(node);
+    if (![b.x, b.y, b.width, b.height].every(Number.isFinite)) continue;
+    minX = Math.min(minX, b.x);
+    minY = Math.min(minY, b.y);
+    maxX = Math.max(maxX, b.x + b.width);
+    maxY = Math.max(maxY, b.y + b.height);
+  }
+  if (!Number.isFinite(minX)) return null;
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+export type SnapGuide = {
+  /** 'x' is a vertical guide line at x = position; 'y' is a horizontal one at y = position. */
+  axis: 'x' | 'y';
+  position: number;
+  from: number;
+  to: number;
+};
+
+/**
+ * Alignment snapping for a dragged box: aligns its left/center/right and top/middle/bottom
+ * with the same lines of nearby boxes. Returns the correction to add to the drag delta plus
+ * the guide lines to draw.
+ */
+export function computeDragSnap(
+  moving: Bounds,
+  others: Bounds[],
+  threshold: number
+): { dx: number; dy: number; guides: SnapGuide[] } {
+  const linesX = (b: Bounds) => [b.x, b.x + b.width / 2, b.x + b.width];
+  const linesY = (b: Bounds) => [b.y, b.y + b.height / 2, b.y + b.height];
+
+  let bestX: { delta: number; position: number; other: Bounds } | null = null;
+  let bestY: { delta: number; position: number; other: Bounds } | null = null;
+
+  for (const other of others) {
+    for (const target of linesX(other)) {
+      for (const own of linesX(moving)) {
+        const delta = target - own;
+        if (Math.abs(delta) <= threshold && (!bestX || Math.abs(delta) < Math.abs(bestX.delta))) {
+          bestX = { delta, position: target, other };
+        }
+      }
+    }
+    for (const target of linesY(other)) {
+      for (const own of linesY(moving)) {
+        const delta = target - own;
+        if (Math.abs(delta) <= threshold && (!bestY || Math.abs(delta) < Math.abs(bestY.delta))) {
+          bestY = { delta, position: target, other };
+        }
+      }
+    }
+  }
+
+  const dx = bestX ? bestX.delta : 0;
+  const dy = bestY ? bestY.delta : 0;
+  const snapped: Bounds = { ...moving, x: moving.x + dx, y: moving.y + dy };
+  const guides: SnapGuide[] = [];
+  if (bestX) {
+    guides.push({
+      axis: 'x',
+      position: bestX.position,
+      from: Math.min(snapped.y, bestX.other.y),
+      to: Math.max(snapped.y + snapped.height, bestX.other.y + bestX.other.height),
+    });
+  }
+  if (bestY) {
+    guides.push({
+      axis: 'y',
+      position: bestY.position,
+      from: Math.min(snapped.x, bestY.other.x),
+      to: Math.max(snapped.x + snapped.width, bestY.other.x + bestY.other.width),
+    });
+  }
+  return { dx, dy, guides };
+}
+
+/** Greedy word wrap using an average glyph width estimate; the last line is ellipsized. */
+export function wrapLabelLines(
+  text: string,
+  maxWidth: number,
+  fontSize: number,
+  maxLines = 3
+): string[] {
+  const clean = text.trim().replace(/\s+/g, ' ');
+  if (!clean) return [];
+  const maxChars = Math.max(4, Math.floor(maxWidth / (fontSize * 0.56)));
+  const lines: string[] = [];
+  let current = '';
+  for (const word of clean.split(' ')) {
+    let rest = word;
+    while (rest.length > maxChars) {
+      if (current) {
+        lines.push(current);
+        current = '';
+      }
+      lines.push(rest.slice(0, maxChars));
+      rest = rest.slice(maxChars);
+    }
+    const candidate = current ? `${current} ${rest}` : rest;
+    if (candidate.length <= maxChars) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = rest;
+    }
+  }
+  if (current) lines.push(current);
+  if (lines.length <= maxLines) return lines;
+  const kept = lines.slice(0, maxLines);
+  const last = kept[maxLines - 1];
+  kept[maxLines - 1] = `${last.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+  return kept;
+}
+
+/** Smooth SVG path through freehand points using midpoint quadratic curves. */
+export function strokeToSmoothPath(points: Point[]): string {
+  if (points.length === 0) return '';
+  const f = (n: number) => n.toFixed(1);
+  if (points.length < 3) {
+    return points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${f(p.x)} ${f(p.y)}`).join(' ');
+  }
+  let d = `M ${f(points[0].x)} ${f(points[0].y)}`;
+  for (let i = 1; i < points.length - 1; i++) {
+    const midX = (points[i].x + points[i + 1].x) / 2;
+    const midY = (points[i].y + points[i + 1].y) / 2;
+    d += ` Q ${f(points[i].x)} ${f(points[i].y)} ${f(midX)} ${f(midY)}`;
+  }
+  const last = points[points.length - 1];
+  d += ` L ${f(last.x)} ${f(last.y)}`;
+  return d;
+}
+
+/**
+ * Moves a group of nodes together. Shapes, ink and text translate rigidly. A selected
+ * connector keeps any end that is attached to a shape (that end follows its shape) and only
+ * its free ends translate, so arrows never detach when a group is dragged.
+ */
+export function translateNodes(
+  nodes: DiagramNode[],
+  ids: ReadonlySet<string>,
+  dx: number,
+  dy: number
+): DiagramNode[] {
+  if (!Number.isFinite(dx) || !Number.isFinite(dy) || ids.size === 0) return nodes;
+  const shapeIds = new Set(nodes.filter((n) => n.type === 'shape').map((n) => n.id));
+  const movedShapes: ShapeNode[] = [];
+
+  let next = nodes.map((node) => {
+    if (!ids.has(node.id)) return node;
+    if (node.type !== 'connector') {
+      const moved = translateNode(node, dx, dy);
+      if (moved.type === 'shape') movedShapes.push(moved);
+      return moved;
+    }
+    const moveEnd = (end: Endpoint): Endpoint =>
+      end.shapeId && shapeIds.has(end.shapeId)
+        ? end
+        : { point: { x: end.point.x + dx, y: end.point.y + dy } };
+    return { ...node, start: moveEnd(node.start), end: moveEnd(node.end) };
+  });
+
+  for (const shape of movedShapes) {
+    next = updateBoundConnectors(next, shape);
+  }
+  return next;
+}
+
+function segmentsCross(a: Point, b: Point, c: Point, d: Point): boolean {
+  const cross = (o: Point, p: Point, q: Point) =>
+    (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x);
+  const d1 = cross(c, d, a);
+  const d2 = cross(c, d, b);
+  const d3 = cross(a, b, c);
+  const d4 = cross(a, b, d);
+  return d1 * d2 < 0 && d3 * d4 < 0;
+}
+
+/** Normalizes a drag from `a` to `b` into a positive-size rectangle. */
+export function rectFromPoints(a: Point, b: Point): Bounds {
+  return {
+    x: Math.min(a.x, b.x),
+    y: Math.min(a.y, b.y),
+    width: Math.abs(a.x - b.x),
+    height: Math.abs(a.y - b.y),
+  };
+}
+
+/**
+ * Ids of every node a selection rectangle touches, in layer order. Connectors are tested as
+ * line segments so a diagonal arrow is not picked up by its empty bounding box.
+ */
+export function nodesInRect(nodes: DiagramNode[], rect: Bounds): string[] {
+  const inside = (p: Point) =>
+    p.x >= rect.x && p.x <= rect.x + rect.width && p.y >= rect.y && p.y <= rect.y + rect.height;
+  const corners: Point[] = [
+    { x: rect.x, y: rect.y },
+    { x: rect.x + rect.width, y: rect.y },
+    { x: rect.x + rect.width, y: rect.y + rect.height },
+    { x: rect.x, y: rect.y + rect.height },
+  ];
+  return nodes
+    .filter((node) => {
+      if (node.type === 'connector') {
+        const a = node.start.point;
+        const b = node.end.point;
+        if (inside(a) || inside(b)) return true;
+        return corners.some((c, i) => segmentsCross(a, b, c, corners[(i + 1) % 4]));
+      }
+      const nb = getNodeBounds(node);
+      return (
+        nb.x <= rect.x + rect.width &&
+        nb.x + nb.width >= rect.x &&
+        nb.y <= rect.y + rect.height &&
+        nb.y + nb.height >= rect.y
+      );
+    })
+    .map((n) => n.id);
+}

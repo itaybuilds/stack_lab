@@ -7,7 +7,7 @@ StackLab uses **Vitest** (`vitest run`) for non-interactive unit and regression 
 ## 1. Commands
 
 ```bash
-npm test       # Runs all Vitest suites (29 tests across 3 files)
+npm test       # Runs all Vitest suites (51 tests across 6 files)
 npm run lint   # Runs tsc --noEmit
 npm run build  # Runs vite build (static bundle verification)
 ```
@@ -19,8 +19,11 @@ npm run build  # Runs vite build (static bundle verification)
 | Suite | Tests | Coverage |
 | --- | --- | --- |
 | `src/domain/recognition.test.ts` | 14 | Rectangles, squares, circles, ellipses, terminators, diamonds, parallelograms, triangles, single-stroke & multi-stroke database cylinders, cap-completion detection, single/double/wide arrows, distant arrow ray-cast snapping, ink fallback |
-| `src/domain/commands.test.ts` | 8 | Two-step Undo/Redo on recognition, undoable Clear, redo invalidation on new edit, atomic AI batches, stale revision rejection, bound connector updates on move & resize, split database cap upgrade, layer up/down ordering, regular `ADD_INK`, `RESIZE_NODE`, `RESIZE_CONNECTOR_ENDPOINT` |
-| `src/ai/sketchTools.test.ts` | 7 | `<= 5` tool schema guard, allowlist enum validation, compact factual context builder, non-English detection, relative placement grounding (`"Create a database below API Gateway"`), missing-anchor error preservation, swapped `rename_shape` repair, misclassified color edit repair, confirmation protection on `delete_shape` |
+| `src/domain/commands.test.ts` | 13 | Two-step Undo/Redo on recognition, undoable Clear, redo invalidation on new edit, atomic AI batches, stale revision rejection, bound connector updates on move & resize, split database cap upgrade, layer up/down ordering, regular `ADD_INK`, `RESIZE_NODE`, `RESIZE_CONNECTOR_ENDPOINT`, boot from a saved document, `DUPLICATE_NODE`, undoable `LOAD_DOCUMENT`, viewport-aware AI placement, relative placement far outside the old logical board |
+| `src/ai/sketchTools.test.ts` | 10 | `<= 5` tool schema guard, allowlist enum validation, compact factual context builder, non-English detection, relative placement grounding (`"Create a database below API Gateway"`), missing-anchor error preservation, swapped `rename_shape` repair, misclassified color edit repair, confirmation protection on `delete_shape`, collapsed `connect_shapes` endpoint repair, placement phrase trimmed from labels, unlabeled `"Make <Shape> <color>"` re-grounding |
+| `src/domain/persistence.test.ts` | 3 | Round trip of all node types, rejection of foreign/newer/malformed documents, dropping invalid nodes/enums/duplicate ids, detaching dangling connector bindings, `nextId` recovery |
+| `src/domain/geometry.test.ts` | 6 | Drag alignment snapping + guides, label word wrap/ellipsis, smooth ink path, content bounds |
+| `src/ai/aiSuggestions.test.ts` | 5 | Board-aware suggestion chips (starter, selection, connected/unlabeled/ambiguous shapes), multi-step prompt splitting |
 
 ---
 
@@ -36,6 +39,10 @@ Unit tests in `sketchTools.test.ts` test validation and grounding deterministica
 - `"Delete Client"`
 
 ---
+
+### Browser-level verification (headless Chrome, real weights)
+
+The floating UI, autosave/restore, dark theme, drag snapping, SVG export, and the AI command queue were exercised in headless Chrome over the DevTools protocol with the real `needle3.cact` download. Verified on the live model: typed commands, one-click suggestion chips, the three-step command `"Create a database below API Gateway, then add a green terminator called Client, then connect Client to API Gateway"`, and the label/endpoint repairs listed above. Observed latency in headless Chrome was ~0.5 s with a warm context and ~3 s when the board context changed.
 
 ## 4. Known Testing Boundaries
 

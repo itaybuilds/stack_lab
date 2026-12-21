@@ -211,4 +211,70 @@ describe('AI Tool Validation & Context Builder', () => {
       )
     ).toBe(false);
   });
+
+  it('repairs connect_shapes endpoints that collapse onto one shape using the two shapes named in the prompt', () => {
+    const collapsed = groundNeedleToolCalls(
+      [{ name: 'connect_shapes', arguments: { from: 'Client', to: 'Client', direction: 'single' } }],
+      'Connect Client to API Gateway',
+      SAMPLE_NODES
+    );
+    expect(collapsed[0]).toEqual({
+      name: 'connect_shapes',
+      arguments: { from: 'Client', to: 'API Gateway', direction: 'single' },
+    });
+    expect(applyAiCommandBatch(SAMPLE_NODES, 10, collapsed).ok).toBe(true);
+
+    // Valid, distinct endpoints from the model are left exactly as emitted
+    const valid = groundNeedleToolCalls(
+      [{ name: 'connect_shapes', arguments: { from: 'API Gateway', to: 'Client' } }],
+      'Connect Client to API Gateway',
+      SAMPLE_NODES
+    );
+    expect(valid[0].arguments).toEqual({ from: 'API Gateway', to: 'Client' });
+
+    // Only one board shape named in the prompt: nothing to repair with
+    const unrepairable = groundNeedleToolCalls(
+      [{ name: 'connect_shapes', arguments: { from: 'Client', to: 'Client' } }],
+      'Connect Client to Billing',
+      SAMPLE_NODES
+    );
+    expect(unrepairable[0].arguments).toEqual({ from: 'Client', to: 'Client' });
+  });
+
+  it('cuts a swallowed placement phrase out of add_shape labels', () => {
+    const [explicit] = groundNeedleToolCalls(
+      [{ name: 'add_shape', arguments: { kind: 'database', label: 'Store below Client' } }],
+      'Add a database called Store below Client',
+      SAMPLE_NODES
+    );
+    expect(explicit.arguments).toMatchObject({ label: 'Store', position: 'below', relativeTo: 'Client' });
+
+    const [implicit] = groundNeedleToolCalls(
+      [{ name: 'add_shape', arguments: { kind: 'diamond', label: 'Right of API Gateway' } }],
+      'Add a diamond right of API Gateway',
+      SAMPLE_NODES
+    );
+    expect(implicit.arguments).toMatchObject({ position: 'right', relativeTo: 'API Gateway' });
+    expect((implicit.arguments as { label?: string }).label).toBeUndefined();
+    expect(describeToolCall(implicit)).toBe('Add blue diamond right of "API Gateway"');
+  });
+
+  it('re-grounds an unlabeled add_shape emitted for "Make <Shape> <color>" into a color edit', () => {
+    const [call] = groundNeedleToolCalls(
+      [{ name: 'add_shape', arguments: { kind: 'terminator', color: 'green' } }],
+      'Make API Gateway green',
+      SAMPLE_NODES
+    );
+    expect(call).toEqual({
+      name: 'set_shape_color',
+      arguments: { target: 'API Gateway', color: 'green' },
+    });
+    // A real creation request keeps its add_shape
+    const [creation] = groundNeedleToolCalls(
+      [{ name: 'add_shape', arguments: { kind: 'terminator', color: 'green' } }],
+      'Add a green terminator',
+      SAMPLE_NODES
+    );
+    expect(creation.name).toBe('add_shape');
+  });
 });

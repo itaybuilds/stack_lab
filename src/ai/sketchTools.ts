@@ -316,6 +316,35 @@ function findUniqueShapeByPhrase(shapes: ShapeNode[], phrase: string): ShapeNode
   return undefined;
 }
 
+/** Uniquely labeled shapes whose full label appears in the prompt, in order of appearance. */
+function findShapesMentionedInPrompt(shapes: ShapeNode[], prompt: string): ShapeNode[] {
+  let remaining = normalizeText(prompt);
+  const labelCounts = new Map<string, number>();
+  for (const s of shapes) {
+    const label = normalizeText(s.label ?? '');
+    if (label) labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+  }
+  const hits: Array<{ shape: ShapeNode; index: number }> = [];
+  // Longest labels first so "API" is not matched inside "API Gateway"
+  const candidates = shapes
+    .filter((s) => labelCounts.get(normalizeText(s.label ?? '')) === 1)
+    .sort((a, b) => (b.label?.length ?? 0) - (a.label?.length ?? 0));
+  for (const shape of candidates) {
+    const label = normalizeText(shape.label ?? '');
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = new RegExp(`(^|[^a-z0-9])${escaped}(?![a-z0-9])`).exec(remaining);
+    if (!match) continue;
+    const index = match.index + match[1].length;
+    hits.push({ shape, index });
+    remaining =
+      remaining.slice(0, index) + ' '.repeat(label.length) + remaining.slice(index + label.length);
+  }
+  return hits.sort((a, b) => a.index - b.index).map((h) => h.shape);
+}
+
+const RELATIVE_CUE_TAIL =
+  /(^|\s+)(below|underneath|under|above|over|to the left of|left of|to the right of|right of|next to|beside)\s+.*$/i;
+
 function extractRawRelativeCue(
   prompt: string
 ): { position: DirectionPosition; phrase: string } | null {
@@ -394,8 +423,13 @@ export function groundNeedleToolCalls(
       const args = call.arguments;
 
       // Guard against "Make API Gateway green" misclassified by small model as add_shape
-      if (!wantsCreation && args.label && args.color) {
-        const existingTarget = findUniqueShapeByPhrase(shapes, args.label);
+      if (!wantsCreation && args.color) {
+        const mentioned = findShapesMentionedInPrompt(shapes, promptText);
+        const existingTarget = args.label
+          ? findUniqueShapeByPhrase(shapes, args.label)
+          : mentioned.length === 1
+            ? mentioned[0]
+            : undefined;
         if (existingTarget && /\b(make|turn|color|set|change)\b/i.test(promptText)) {
           return {
             name: 'set_shape_color',
@@ -427,6 +461,12 @@ export function groundNeedleToolCalls(
         if (!nextPosition || nextPosition === 'center') {
           nextPosition = rawCue.position;
         }
+        // Needle 3 often swallows the placement phrase into the label
+        // ("Store below Client"); cut the label at the cue.
+        if (nextLabel) {
+          const trimmed = nextLabel.replace(RELATIVE_CUE_TAIL, '').trim();
+          nextLabel = trimmed || undefined;
+        }
         const leakRef = anchorMatch?.label ?? rawCue.phrase;
         if (!explicitLabel && nextLabel && isAnchorLabelLeak(nextLabel, leakRef)) {
           nextLabel = undefined;
@@ -444,6 +484,28 @@ export function groundNeedleToolCalls(
           relativeTo: nextRelativeTo,
         },
       };
+    }
+
+    if (call.name === 'connect_shapes') {
+      // Needle 3 occasionally fills both endpoints with the same shape. When its own
+      // endpoints are not two distinct board shapes but the prompt names exactly two,
+      // take those in the order the user wrote them.
+      const fromMatch = findUniqueShapeByPhrase(shapes, call.arguments.from);
+      const toMatch = findUniqueShapeByPhrase(shapes, call.arguments.to);
+      if (!fromMatch || !toMatch || fromMatch.id === toMatch.id) {
+        const mentioned = findShapesMentionedInPrompt(shapes, promptText);
+        if (mentioned.length === 2) {
+          return {
+            name: 'connect_shapes',
+            arguments: {
+              ...call.arguments,
+              from: mentioned[0].label ?? mentioned[0].id,
+              to: mentioned[1].label ?? mentioned[1].id,
+            },
+          };
+        }
+      }
+      return call;
     }
 
     if (call.name === 'rename_shape') {
@@ -533,12 +595,16 @@ export function areSuppressedCallsGroundedInPrompt(
   });
 }
 
+function describePosition(position: 'above' | 'below' | 'left' | 'right'): string {
+  return position === 'left' || position === 'right' ? `${position} of` : position;
+}
+
 export function describeToolCall(call: AiToolCommand): string {
   switch (call.name) {
     case 'add_shape': {
       const rel =
         call.arguments.relativeTo && call.arguments.position && call.arguments.position !== 'center'
-          ? ` ${call.arguments.position} "${call.arguments.relativeTo}"`
+          ? ` ${describePosition(call.arguments.position)} "${call.arguments.relativeTo}"`
           : '';
       return `Add ${call.arguments.color ?? 'blue'} ${call.arguments.kind}${
         call.arguments.label ? ` "${call.arguments.label}"` : ''

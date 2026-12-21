@@ -25,6 +25,7 @@ import {
   snapConnectorEndpoints,
   snapEndpointToShapes,
   translateNode,
+  translateNodes,
   updateBoundConnectors,
 } from './geometry';
 import { isCylinderBodyForCap, RecognitionResult } from './recognition';
@@ -107,22 +108,61 @@ export type DiagramAction =
   | { type: 'SET_NODE_COLOR'; id: string; color: PaletteColor }
   | { type: 'REORDER_NODE_LAYER'; id: string; direction: 'up' | 'down' }
   | { type: 'DELETE_NODE'; id: string }
+  | { type: 'DUPLICATE_NODE'; id: string }
+  | { type: 'MOVE_NODES'; ids: string[]; dx: number; dy: number }
+  | { type: 'DELETE_NODES'; ids: string[] }
+  | { type: 'DUPLICATE_NODES'; ids: string[] }
+  | { type: 'SET_NODES_COLOR'; ids: string[]; color: PaletteColor }
   | { type: 'CLEAR_BOARD' }
-  | { type: 'APPLY_AI_BATCH'; expectedRevision: number; calls: AiToolCommand[]; summary: string }
+  | { type: 'LOAD_DOCUMENT'; nodes: DiagramNode[]; nextId: number }
+  | {
+      type: 'APPLY_AI_BATCH';
+      expectedRevision: number;
+      calls: AiToolCommand[];
+      summary: string;
+      placementArea?: Bounds;
+    }
   | { type: 'UNDO' }
   | { type: 'REDO' };
 
-export function createInitialHistoryState(): DiagramHistoryState {
+export function createInitialHistoryState(
+  saved?: { nodes: DiagramNode[]; nextId: number } | null
+): DiagramHistoryState {
   return {
-    present: { nodes: [], revision: 1 },
+    present: { nodes: saved?.nodes ?? [], revision: 1 },
     past: [],
     future: [],
-    nextId: 1,
+    nextId: saved ? Math.max(1, saved.nextId) : 1,
   };
 }
 
 function makeId(prefix: string, counter: number): string {
   return `${prefix}-${counter}`;
+}
+
+const DUPLICATE_OFFSET = 24;
+
+const NODE_ID_PREFIX: Record<DiagramNode['type'], string> = {
+  shape: 's',
+  connector: 'c',
+  ink: 'ink',
+  text: 't',
+};
+
+/** Id that DUPLICATE_NODE will assign to the copy of `node` given the current `nextId`. */
+export function duplicateIdFor(node: DiagramNode, nextId: number): string {
+  return makeId(NODE_ID_PREFIX[node.type], nextId);
+}
+
+/**
+ * Ids that DUPLICATE_NODES will assign to the copies of `ids`, in layer order, given the
+ * current `nextId`.
+ */
+export function duplicateIdsFor(nodes: DiagramNode[], ids: string[], nextId: number): string[] {
+  const wanted = new Set(ids);
+  return nodes
+    .filter((n) => wanted.has(n.id))
+    .map((n, i) => makeId(NODE_ID_PREFIX[n.type], nextId + i));
 }
 
 function pushHistory(
@@ -206,10 +246,21 @@ function findSafePlacement(
   width: number,
   height: number,
   position: 'center' | 'above' | 'below' | 'left' | 'right' = 'center',
-  relativeShape?: ShapeNode
+  relativeShape?: ShapeNode,
+  area: Bounds = CANVAS_LOGICAL_BOUNDS
 ): Bounds {
   const gap = 46;
   let candidate: Bounds;
+  // Shapes placed relative to an anchor follow the anchor anywhere on the infinite canvas;
+  // only free placements are kept inside the placement area (the visible viewport).
+  const fit = (b: Bounds): Bounds =>
+    relativeShape
+      ? b
+      : {
+          ...b,
+          x: clamp(b.x, area.x + 32, Math.max(area.x + 32, area.x + area.width - b.width - 32)),
+          y: clamp(b.y, area.y + 32, Math.max(area.y + 32, area.y + area.height - b.height - 32)),
+        };
 
   if (relativeShape) {
     const rb = relativeShape.bounds;
@@ -226,28 +277,22 @@ function findSafePlacement(
       candidate = { x: rc.x - width / 2, y: rb.y + rb.height + gap, width, height };
     }
   } else {
-    const cx = CANVAS_LOGICAL_BOUNDS.width / 2;
-    const cy = CANVAS_LOGICAL_BOUNDS.height / 2;
+    const cx = area.x + area.width / 2;
+    const cy = area.y + area.height / 2;
     if (position === 'above') {
-      candidate = { x: cx - width / 2, y: 80, width, height };
+      candidate = { x: cx - width / 2, y: area.y + 80, width, height };
     } else if (position === 'below') {
-      candidate = { x: cx - width / 2, y: CANVAS_LOGICAL_BOUNDS.height - height - 80, width, height };
+      candidate = { x: cx - width / 2, y: area.y + area.height - height - 80, width, height };
     } else if (position === 'left') {
-      candidate = { x: 100, y: cy - height / 2, width, height };
+      candidate = { x: area.x + 100, y: cy - height / 2, width, height };
     } else if (position === 'right') {
-      candidate = { x: CANVAS_LOGICAL_BOUNDS.width - width - 100, y: cy - height / 2, width, height };
+      candidate = { x: area.x + area.width - width - 100, y: cy - height / 2, width, height };
     } else {
       candidate = { x: cx - width / 2, y: cy - height / 2, width, height };
     }
   }
 
-  // Clamp inside logical board
-  candidate = {
-    x: clamp(candidate.x, 32, CANVAS_LOGICAL_BOUNDS.width - width - 32),
-    y: clamp(candidate.y, 32, CANVAS_LOGICAL_BOUNDS.height - height - 32),
-    width,
-    height,
-  };
+  candidate = fit(candidate);
 
   // Nudge downward or right if overlapping another shape
   const offsets: Point[] = [
@@ -261,12 +306,12 @@ function findSafePlacement(
   ];
 
   for (const offset of offsets) {
-    const test: Bounds = {
-      x: clamp(candidate.x + offset.x, 32, CANVAS_LOGICAL_BOUNDS.width - width - 32),
-      y: clamp(candidate.y + offset.y, 32, CANVAS_LOGICAL_BOUNDS.height - height - 32),
+    const test: Bounds = fit({
+      x: candidate.x + offset.x,
+      y: candidate.y + offset.y,
       width,
       height,
-    };
+    });
     const overlaps = existingShapes.some((s) => boundsIntersect(expandBounds(s.bounds, 12), test));
     if (!overlaps) {
       return test;
@@ -279,7 +324,8 @@ function findSafePlacement(
 export function applyAiCommandBatch(
   nodes: DiagramNode[],
   nextIdStart: number,
-  calls: AiToolCommand[]
+  calls: AiToolCommand[],
+  placementArea: Bounds = CANVAS_LOGICAL_BOUNDS
 ): { ok: true; nodes: DiagramNode[]; nextId: number; executedDescriptions: string[] } | { ok: false; error: string } {
   if (calls.length === 0) {
     return { ok: false, error: 'No valid diagram commands were produced.' };
@@ -314,7 +360,8 @@ export function applyAiCommandBatch(
         dims.width,
         dims.height,
         args.position ?? (relShape ? 'below' : 'center'),
-        relShape
+        relShape,
+        placementArea
       );
       const label = args.label ? args.label.trim().slice(0, 48) : undefined;
       const shape: ShapeNode = {
@@ -328,7 +375,7 @@ export function applyAiCommandBatch(
       working.push(shape);
       const relDesc =
         relShape && args.position && args.position !== 'center'
-          ? ` ${args.position} "${relShape.label ?? relShape.id}"`
+          ? ` ${args.position === 'left' || args.position === 'right' ? `${args.position} of` : args.position} "${relShape.label ?? relShape.id}"`
           : '';
       executedDescriptions.push(
         `Added ${color} ${args.kind}${label ? ` "${label}"` : ''}${relDesc}`
@@ -403,7 +450,8 @@ export function applyAiCommandBatch(
           targetRes.shape.bounds.width,
           targetRes.shape.bounds.height,
           call.arguments.direction,
-          relShape
+          relShape,
+          placementArea
         );
       } else {
         const step = 110;
@@ -416,22 +464,14 @@ export function applyAiCommandBatch(
         if (call.arguments.direction === 'center') {
           nextBounds = {
             ...targetRes.shape.bounds,
-            x: CANVAS_LOGICAL_BOUNDS.width / 2 - targetRes.shape.bounds.width / 2,
-            y: CANVAS_LOGICAL_BOUNDS.height / 2 - targetRes.shape.bounds.height / 2,
+            x: placementArea.x + placementArea.width / 2 - targetRes.shape.bounds.width / 2,
+            y: placementArea.y + placementArea.height / 2 - targetRes.shape.bounds.height / 2,
           };
         } else {
           nextBounds = {
             ...targetRes.shape.bounds,
-            x: clamp(
-              targetRes.shape.bounds.x + dx,
-              24,
-              CANVAS_LOGICAL_BOUNDS.width - targetRes.shape.bounds.width - 24
-            ),
-            y: clamp(
-              targetRes.shape.bounds.y + dy,
-              24,
-              CANVAS_LOGICAL_BOUNDS.height - targetRes.shape.bounds.height - 24
-            ),
+            x: targetRes.shape.bounds.x + dx,
+            y: targetRes.shape.bounds.y + dy,
           };
         }
       }
@@ -739,6 +779,96 @@ export function diagramReducer(
       return pushHistory(state, nextNodes, 'Delete object');
     }
 
+    case 'DUPLICATE_NODE': {
+      const target = state.present.nodes.find((n) => n.id === action.id);
+      if (!target) return state;
+      const moved = translateNode(target, DUPLICATE_OFFSET, DUPLICATE_OFFSET);
+      const copy = { ...moved, id: duplicateIdFor(target, state.nextId) } as DiagramNode;
+      if (copy.type === 'shape' || copy.type === 'connector') {
+        delete copy.sourceStrokes;
+      }
+      return pushHistory(state, [...state.present.nodes, copy], 'Duplicate object', state.nextId + 1);
+    }
+
+    case 'MOVE_NODES': {
+      if (!Number.isFinite(action.dx) || !Number.isFinite(action.dy)) return state;
+      if (Math.abs(action.dx) < 0.5 && Math.abs(action.dy) < 0.5) return state;
+      const present = new Set(state.present.nodes.map((n) => n.id));
+      const ids = new Set(action.ids.filter((id) => present.has(id)));
+      if (ids.size === 0) return state;
+      return pushHistory(
+        state,
+        translateNodes(state.present.nodes, ids, action.dx, action.dy),
+        ids.size === 1 ? 'Move object' : `Move ${ids.size} objects`
+      );
+    }
+
+    case 'DELETE_NODES': {
+      const present = new Set(state.present.nodes.map((n) => n.id));
+      const ids = action.ids.filter((id) => present.has(id));
+      if (ids.length === 0) return state;
+      let nextNodes = state.present.nodes;
+      for (const id of ids) nextNodes = deleteNodeAndCleanupConnectors(nextNodes, id);
+      return pushHistory(
+        state,
+        nextNodes,
+        ids.length === 1 ? 'Delete object' : `Delete ${ids.length} objects`
+      );
+    }
+
+    case 'DUPLICATE_NODES': {
+      const wanted = new Set(action.ids);
+      const targets = state.present.nodes.filter((n) => wanted.has(n.id));
+      if (targets.length === 0) return state;
+      const newIds = duplicateIdsFor(state.present.nodes, action.ids, state.nextId);
+      const idMap = new Map(targets.map((n, i) => [n.id, newIds[i]]));
+      const copies = targets.map((node, i): DiagramNode => {
+        if (node.type === 'connector') {
+          // Arrows stay attached only when the shape they point at is copied too
+          const copyEnd = (end: ConnectorNode['start']): ConnectorNode['start'] => {
+            const shapeId = end.shapeId ? idMap.get(end.shapeId) : undefined;
+            const point = { x: end.point.x + DUPLICATE_OFFSET, y: end.point.y + DUPLICATE_OFFSET };
+            return shapeId ? { point, shapeId } : { point };
+          };
+          const { sourceStrokes: _dropped, ...rest } = node;
+          return { ...rest, id: newIds[i], start: copyEnd(node.start), end: copyEnd(node.end) };
+        }
+        const moved = translateNode(node, DUPLICATE_OFFSET, DUPLICATE_OFFSET);
+        const copy = { ...moved, id: newIds[i] } as DiagramNode;
+        if (copy.type === 'shape') delete copy.sourceStrokes;
+        return copy;
+      });
+      return pushHistory(
+        state,
+        [...state.present.nodes, ...copies],
+        copies.length === 1 ? 'Duplicate object' : `Duplicate ${copies.length} objects`,
+        state.nextId + copies.length
+      );
+    }
+
+    case 'SET_NODES_COLOR': {
+      if (!isValidPaletteColor(action.color)) return state;
+      const ids = new Set(action.ids);
+      const changes = state.present.nodes.some((n) => ids.has(n.id) && n.color !== action.color);
+      if (!changes) return state;
+      return pushHistory(
+        state,
+        state.present.nodes.map((n) =>
+          ids.has(n.id) && n.color !== action.color ? { ...n, color: action.color } : n
+        ),
+        'Change color'
+      );
+    }
+
+    case 'LOAD_DOCUMENT': {
+      return pushHistory(
+        state,
+        action.nodes,
+        'Import document',
+        Math.max(state.nextId, action.nextId)
+      );
+    }
+
     case 'CLEAR_BOARD': {
       if (state.present.nodes.length === 0) return state;
       return pushHistory(state, [], 'Clear board');
@@ -749,7 +879,12 @@ export function diagramReducer(
       if (action.expectedRevision !== state.present.revision) {
         return state;
       }
-      const res = applyAiCommandBatch(state.present.nodes, state.nextId, action.calls);
+      const res = applyAiCommandBatch(
+        state.present.nodes,
+        state.nextId,
+        action.calls,
+        action.placementArea
+      );
       if (!res.ok) return state;
       return pushHistory(state, res.nodes, action.summary || 'AI command', res.nextId);
     }

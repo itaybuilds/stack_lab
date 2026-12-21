@@ -4,6 +4,43 @@ All notable features, architectural changes, and bug fixes for **StackLab / Sket
 
 ## Unreleased / Current Browser Release
 
+### Multi-Select & Selection AI
+
+- **Multi-select**: with the Select tool, drag on empty canvas to box-select (`nodesInRect`; arrows are tested as line segments), `Shift`/`Ctrl`/`Cmd`-click adds or removes one object, and `Ctrl/Cmd+A` or the toolbar **Select all** button selects everything. A group moves (with snapping), nudges, recolors, duplicates and deletes as one undoable step.
+- **New reducer actions**: `MOVE_NODES`, `DELETE_NODES`, `DUPLICATE_NODES`, `SET_NODES_COLOR`. Group moves keep arrows attached to their shapes (`translateNodes`); duplicated arrows re-attach to the duplicated shapes.
+- **Behavior change**: dragging empty canvas with the Select tool now draws a selection box instead of panning. Pan with `Space + drag`, the wheel/trackpad, middle mouse, or two fingers.
+- **Selection bar** (`SelectionBar.tsx`): floats next to the selection with up to two one-click AI commands, **Ask AI**, Duplicate and Delete.
+- **Group AI commands** (`buildContextSuggestions`): with several labeled shapes selected, chips offer `Connect these N in order` and `Make all <color>`. They are multi-step prompts run step by step through real Needle 3 inference.
+- AI input: `Tab` on an empty input fills the top suggestion; the placeholder reflects the selection.
+- README links to the live app.
+
+### Pro Workspace: Autosave, Floating UI, Dark Mode & AI in the Drawing Flow
+
+#### Persistence & export
+- **Local autosave**: the board saves to `localStorage` (`stacklab.sketch2flow.doc.v1`) 350 ms after every change and synchronously when the tab is hidden or closed; it is restored on the next visit along with the viewport and preferences. Header shows the save state.
+- **`src/domain/persistence.ts`**: versioned document format with strict validation of stored/imported JSON (allowlisted enums, finite numbers, size caps, id checks, dangling connector bindings detached).
+- **Export menu**: PNG (2x), SVG, JSON save, JSON open (undoable `LOAD_DOCUMENT`), Clear canvas.
+
+#### UI & visibility
+- Full-bleed canvas with a floating toolbar island, floating AI command bar, collapsible sidebar rail, and a 48px header. Replaced `AiAssistantPanel.tsx` with `AiCommandBar.tsx`.
+- **Light and dark themes** driven by CSS variables, with a high-contrast dark diagram palette (`PALETTE_STYLES_DARK`).
+- Thicker strokes, larger bold labels with word wrap (up to three lines), hover outlines, stronger grid dots, keyboard shortcut sheet (`?`).
+- Tool shortcuts (`1-5` / `S P V E T`), `Enter` to label, `Ctrl/Cmd+D` duplicate (`DUPLICATE_NODE`), arrow-key nudge, zoom to fit (`Shift+1`), animated zoom/pan.
+
+#### Drawing feel
+- Live ink is drawn imperatively from coalesced pointer events with curve smoothing; committed nodes are a memoized layer that no longer re-renders per pointer sample.
+- Alignment snapping guides while dragging (`computeDragSnap`, 6 screen px, `Alt` to disable), with bound connectors following live.
+- Recognized shapes pop in and are auto-selected so `Enter` names them immediately.
+- Two-finger pinch zoom and pan on touch devices.
+
+#### Local AI
+- Model warms up in the background when its weights are already cached.
+- Board-aware one-click command chips, serial prompt queue, multi-step commands (`"A, then B"`), `↑/↓` prompt history, `/` and `Ctrl/Cmd+K` focus.
+- AI results are grounded against the board at completion time, so drawing while the model thinks no longer discards the result.
+- **Fix**: AI placement no longer clamps to the fixed `960x560` logical board. Free shapes land in the visible viewport; relative placement follows anchors anywhere on the infinite canvas; the view pans to off-screen results and pulses what changed.
+- **Grounding repairs** found by running the real weights: collapsed `connect_shapes` endpoints, placement phrases swallowed into labels (`"Store below Client"`), unlabeled `add_shape` emitted for `"Make <Shape> <color>"`. Relative descriptions now read `right of` / `left of`.
+- One retry with the `Create`/`Add` synonym when the model returns no calls.
+
 ### Initial Build (v1 Baseline from Master Spec)
 - Built **StackLab** browser-only workspace (`React 19`, `TypeScript`, `Vite`, `Tailwind CSS`) landing directly in **Sketch2Flow**.
 - Implemented pure TypeScript geometric recognizer (`src/domain/recognition.ts`) supporting rectangles, circles, ellipses, terminators, diamonds, parallelograms, triangles, database cylinders, lines, single-headed arrows, double-headed arrows, and raw ink fallback.
