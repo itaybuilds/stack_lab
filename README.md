@@ -1,5 +1,7 @@
 # StackLab — Sketch2Flow
 
+**Live app: [https://stacklab.ai.studio/](https://stacklab.ai.studio/)**
+
 **Developer tools. Reimagined.**  
 *Built with AI. Shaped by developers. One prompt at a time.*
 
@@ -8,8 +10,9 @@ StackLab is a 100% client-side, browser-first developer tools workspace—no bac
 Its first tool, **Sketch2Flow**, combines:
 1. **Deterministic Geometric Recognition (Smart Pen)** — Sketch rough rectangles, circles, ellipses, diamonds, triangles, parallelograms, terminators, database cylinders (single-shot or two-step cap + body), lines, and single/double arrows with one pen.
 2. **Regular Freehand Ink (Pen)** — Draw raw freehand strokes without auto-conversion.
-3. **Full Canvas Manipulation** — Select, move, resize (8-handle bounding box for shapes/ink + endpoint handles for connectors), reorder layers (up/down), recolor across 5 palette tones, label inline, erase across drags, and pan/zoom infinitely (`0.2%`–`800%`) with full multi-step Undo/Redo.
-4. **Local On-Device AI (Needle 3 WASM)** — Modify diagrams with English commands (e.g., `"Create a database below API Gateway"`) using Cactus Compute's **Needle 3** (`~35.3 MB`) running inside an isolated browser Web Worker.
+3. **Full Canvas Manipulation** — Select, move (with alignment snapping guides), duplicate, nudge, resize (8-handle bounding box for shapes/ink + endpoint handles for connectors), reorder layers (up/down), multi-select (box select, Shift-click, `Ctrl/Cmd+A`), recolor across 5 palette tones, label inline, erase across drags, and pan/zoom infinitely (`0.2%`–`800%`) with full multi-step Undo/Redo.
+4. **Local On-Device AI (Needle 3 WASM)** — Modify diagrams with English commands (e.g., `"Create a database below API Gateway"`) using Cactus Compute's **Needle 3** (`~35.3 MB`) running inside an isolated browser Web Worker. A floating command bar (`/`) offers one-click, board-aware commands, queues prompts while you keep drawing, and runs multi-step commands (`"A, then B"`).
+5. **Local Autosave & Export** — The diagram autosaves to `localStorage` and is restored on return; export PNG, SVG, or a re-openable JSON file. Light and dark themes.
 
 ---
 
@@ -18,7 +21,7 @@ Its first tool, **Sketch2Flow**, combines:
 ```bash
 npm install
 npm run dev      # Starts Vite dev server on port 3000
-npm test         # Runs Vitest suite (29 tests across 3 files)
+npm test         # Runs Vitest suite (51 tests across 6 files)
 npm run lint     # Type-checks with tsc --noEmit
 npm run build    # Produces static production bundle in dist/
 ```
@@ -29,7 +32,8 @@ npm run build    # Produces static production bundle in dist/
 
 - **WASM Engine**: `public/ai/cactus.wasm` and `src/ai/cactusEngine.js` are served from static app assets.
 - **Lazy Model Download**: On first AI use (clicking **Load** or sending a prompt), the browser fetches `needle3.cact` (`35,335,380` bytes) from Hugging Face and caches it in the browser's `Cache API` (`stacklab-needle3-v1`) so repeat visits load offline/locally.
-- **Privacy**: Diagrams, strokes, and prompts never leave the browser.
+- **Auto-Warm**: Once the weights are cached, the model loads in the background on later visits so the first command is instant (never triggers the download by itself).
+- **Privacy**: Diagrams, strokes, and prompts never leave the browser. Autosave uses this browser's `localStorage` only.
 - **Drawing First**: Manual drawing, recognition, resizing, and undo/redo work immediately without loading the AI model.
 
 ---

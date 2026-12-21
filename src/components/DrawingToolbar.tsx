@@ -1,19 +1,21 @@
 import {
   BringToFront,
+  Copy,
   Eraser,
-  MousePointer,
+  MousePointer2,
   Pencil,
-  PenTool,
   Redo2,
   SendToBack,
+  SquareDashedMousePointer,
   Trash2,
   Type,
   Undo2,
+  Wand2,
 } from 'lucide-react';
 import {
   PALETTE_ORDER,
-  PALETTE_STYLES,
   PaletteColor,
+  PaletteStyle,
   ToolMode,
 } from '../domain/diagramModel';
 
@@ -21,83 +23,107 @@ type DrawingToolbarProps = {
   tool: ToolMode;
   onSelectTool: (tool: ToolMode) => void;
   color: PaletteColor;
+  palettes: Record<PaletteColor, PaletteStyle>;
   onSelectColor: (color: PaletteColor) => void;
   canUndo: boolean;
   canRedo: boolean;
-  hasNodes: boolean;
+  hasSelection: boolean;
+  canSelectAll: boolean;
+  onSelectAll: () => void;
   canMoveLayerUp: boolean;
   canMoveLayerDown: boolean;
   onMoveLayerUp: () => void;
   onMoveLayerDown: () => void;
+  onDuplicate: () => void;
+  onDeleteSelected: () => void;
   onUndo: () => void;
   onRedo: () => void;
-  onClear: () => void;
 };
 
-const TOOLS: Array<{ id: ToolMode; label: string; icon: typeof PenTool; shortcut: string }> = [
-  { id: 'pen', label: 'Smart Pen', icon: PenTool, shortcut: 'Draw any shape or arrow' },
-  { id: 'ink', label: 'Pen', icon: Pencil, shortcut: 'Draw regular freehand ink' },
-  { id: 'select', label: 'Select', icon: MousePointer, shortcut: 'Select, drag, resize, or double-click to label' },
-  { id: 'erase', label: 'Erase', icon: Eraser, shortcut: 'Click an object to delete it' },
-  { id: 'text', label: 'Text', icon: Type, shortcut: 'Click canvas or shape to add label' },
+export const TOOL_SHORTCUTS: Array<{
+  id: ToolMode;
+  label: string;
+  icon: typeof Pencil;
+  digit: string;
+  letter: string;
+  hint: string;
+}> = [
+  { id: 'pen', label: 'Smart Pen', icon: Wand2, digit: '1', letter: 'S', hint: 'Draw any shape or arrow and it snaps clean' },
+  { id: 'ink', label: 'Pen', icon: Pencil, digit: '2', letter: 'P', hint: 'Freehand ink, kept as drawn' },
+  { id: 'select', label: 'Select', icon: MousePointer2, digit: '3', letter: 'V', hint: 'Move, resize, and label objects' },
+  { id: 'erase', label: 'Erase', icon: Eraser, digit: '4', letter: 'E', hint: 'Click or sweep across objects' },
+  { id: 'text', label: 'Text', icon: Type, digit: '5', letter: 'T', hint: 'Click the canvas or a shape' },
 ];
+
+const iconBtn =
+  'inline-flex items-center justify-center w-9 h-9 rounded-lg text-ink-2 hover:bg-surface-2 disabled:opacity-35 disabled:pointer-events-none focus-visible:outline-2 focus-visible:outline-accent transition-colors shrink-0';
+
+function Divider() {
+  return <div className="h-6 w-px bg-line mx-1 shrink-0" aria-hidden="true" />;
+}
 
 export function DrawingToolbar({
   tool,
   onSelectTool,
   color,
+  palettes,
   onSelectColor,
   canUndo,
   canRedo,
-  hasNodes,
+  hasSelection,
+  canSelectAll,
+  onSelectAll,
   canMoveLayerUp,
   canMoveLayerDown,
   onMoveLayerUp,
   onMoveLayerDown,
+  onDuplicate,
+  onDeleteSelected,
   onUndo,
   onRedo,
-  onClear,
 }: DrawingToolbarProps) {
   return (
     <div
       role="toolbar"
       aria-label="Drawing tools and palette"
-      className="flex items-center gap-1 md:gap-1.5 px-2.5 md:px-5 py-2 border-y border-[#e2e8f0] bg-white flex-wrap min-h-[56px] shrink-0"
+      className="pointer-events-auto max-w-full flex items-center gap-0.5 p-1 bg-surface border border-line rounded-2xl shadow-float overflow-x-auto no-scrollbar"
     >
-      <div className="flex items-center gap-1">
-        {TOOLS.map((item) => {
-          const Icon = item.icon;
-          const active = tool === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onSelectTool(item.id)}
-              aria-pressed={active}
-              aria-label={item.label}
-              title={`${item.label} — ${item.shortcut}`}
-              className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] px-2.5 md:px-3 py-1.5 rounded-[7px] text-xs transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2563eb] focus-visible:outline-offset-2 ${
-                active
-                  ? 'bg-[#dbeafe] text-[#1d4ed8] font-semibold'
-                  : 'text-[#475569] hover:bg-slate-100'
+      {TOOL_SHORTCUTS.map((item) => {
+        const Icon = item.icon;
+        const active = tool === item.id;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => onSelectTool(item.id)}
+            aria-pressed={active}
+            aria-label={item.label}
+            title={`${item.label} (${item.digit} or ${item.letter}) — ${item.hint}`}
+            className={`relative inline-flex items-center justify-center gap-1.5 h-9 px-2.5 rounded-lg text-xs whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-accent ${
+              active
+                ? 'bg-accent-soft text-accent-ink font-semibold'
+                : 'text-ink-2 hover:bg-surface-2'
+            }`}
+          >
+            <Icon className="w-[18px] h-[18px] shrink-0" strokeWidth={1.9} />
+            <span className="hidden xl:inline">{item.label}</span>
+            <span
+              className={`hidden md:inline font-mono-tabular text-[9px] leading-none self-end mb-1 ${
+                active ? 'text-accent-ink/70' : 'text-muted/80'
               }`}
+              aria-hidden="true"
             >
-              <Icon className="w-[17px] h-[17px] shrink-0" strokeWidth={1.75} />
-              <span className="hidden sm:inline">{item.label}</span>
-            </button>
-          );
-        })}
-      </div>
+              {item.digit}
+            </span>
+          </button>
+        );
+      })}
 
-      <div className="hidden sm:block h-6 w-px bg-[#e2e8f0] mx-1.5" aria-hidden="true" />
+      <Divider />
 
-      <div
-        role="group"
-        aria-label="Color palette"
-        className="flex items-center gap-2 md:gap-2.5 px-1.5 py-1"
-      >
+      <div role="group" aria-label="Color palette" className="flex items-center gap-1.5 px-1.5 shrink-0">
         {PALETTE_ORDER.map((c) => {
-          const style = PALETTE_STYLES[c];
+          const style = palettes[c];
           const selected = color === c;
           return (
             <button
@@ -107,78 +133,99 @@ export function DrawingToolbar({
               aria-label={`${style.name} color`}
               aria-pressed={selected}
               title={style.name}
-              style={{ backgroundColor: style.stroke }}
-              className={`w-[20px] h-[20px] md:w-[19px] md:h-[19px] rounded-full p-0 border-0 cursor-pointer transition-transform focus-visible:outline-2 focus-visible:outline-[#2563eb] focus-visible:outline-offset-2 ${
-                selected ? 'ring-2 ring-[#2563eb] ring-offset-[3px] scale-105' : 'hover:scale-105'
+              style={{
+                backgroundColor: style.stroke,
+                boxShadow: selected
+                  ? '0 0 0 2px var(--surface), 0 0 0 4px var(--accent)'
+                  : undefined,
+              }}
+              className={`w-5 h-5 rounded-full p-0 border-0 cursor-pointer transition-transform focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 ${
+                selected ? 'scale-105' : 'hover:scale-110'
               }`}
             />
           );
         })}
       </div>
 
-      <div className="flex-1" />
+      <Divider />
 
-      <div className="flex items-center gap-1">
-        <div role="group" aria-label="Layer order" className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={onMoveLayerUp}
-            disabled={!canMoveLayerUp}
-            aria-label="Move layer up"
-            title="Move selected element one layer up"
-            className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] px-2.5 py-1.5 rounded-[7px] text-xs text-[#475569] hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-2 focus-visible:outline-[#2563eb] focus-visible:outline-offset-2 transition-colors"
-          >
-            <BringToFront className="w-[17px] h-[17px]" strokeWidth={1.75} />
-          </button>
+      <button
+        type="button"
+        onClick={onUndo}
+        disabled={!canUndo}
+        aria-label="Undo"
+        title="Undo (Ctrl/Cmd Z)"
+        className={iconBtn}
+      >
+        <Undo2 className="w-[18px] h-[18px]" strokeWidth={1.9} />
+      </button>
+      <button
+        type="button"
+        onClick={onRedo}
+        disabled={!canRedo}
+        aria-label="Redo"
+        title="Redo (Ctrl/Cmd Shift Z)"
+        className={iconBtn}
+      >
+        <Redo2 className="w-[18px] h-[18px]" strokeWidth={1.9} />
+      </button>
 
-          <button
-            type="button"
-            onClick={onMoveLayerDown}
-            disabled={!canMoveLayerDown}
-            aria-label="Move layer down"
-            title="Move selected element one layer down"
-            className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] px-2.5 py-1.5 rounded-[7px] text-xs text-[#475569] hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-2 focus-visible:outline-[#2563eb] focus-visible:outline-offset-2 transition-colors"
-          >
-            <SendToBack className="w-[17px] h-[17px]" strokeWidth={1.75} />
-          </button>
-        </div>
+      <button
+        type="button"
+        onClick={onSelectAll}
+        disabled={!canSelectAll}
+        aria-label="Select all"
+        title="Select all (Ctrl/Cmd A) — or drag a box with the Select tool"
+        className={iconBtn}
+      >
+        <SquareDashedMousePointer className="w-[18px] h-[18px]" strokeWidth={1.9} />
+      </button>
 
-        <div className="hidden sm:block h-6 w-px bg-[#e2e8f0] mx-1" aria-hidden="true" />
-
-        <button
-          type="button"
-          onClick={onUndo}
-          disabled={!canUndo}
-          aria-label="Undo"
-          title="Undo (Ctrl/Cmd+Z)"
-          className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] px-2.5 py-1.5 rounded-[7px] text-xs text-[#475569] hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-2 focus-visible:outline-[#2563eb] focus-visible:outline-offset-2 transition-colors"
-        >
-          <Undo2 className="w-[17px] h-[17px]" strokeWidth={1.75} />
-        </button>
-
-        <button
-          type="button"
-          onClick={onRedo}
-          disabled={!canRedo}
-          aria-label="Redo"
-          title="Redo (Ctrl/Cmd+Shift+Z)"
-          className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] px-2.5 py-1.5 rounded-[7px] text-xs text-[#475569] hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-2 focus-visible:outline-[#2563eb] focus-visible:outline-offset-2 transition-colors"
-        >
-          <Redo2 className="w-[17px] h-[17px]" strokeWidth={1.75} />
-        </button>
-
-        <button
-          type="button"
-          onClick={onClear}
-          disabled={!hasNodes}
-          aria-label="Clear canvas"
-          title="Clear canvas (undoable)"
-          className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-2.5 md:px-3 py-1.5 rounded-[7px] text-xs text-[#475569] hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#2563eb] focus-visible:outline-offset-2 transition-colors"
-        >
-          <Trash2 className="w-[17px] h-[17px] shrink-0" strokeWidth={1.75} />
-          <span className="hidden sm:inline">Clear</span>
-        </button>
-      </div>
+      {hasSelection && (
+        <>
+          <Divider />
+          <div role="group" aria-label="Selected object actions" className="flex items-center gap-0.5 float-in">
+            <button
+              type="button"
+              onClick={onDuplicate}
+              aria-label="Duplicate"
+              title="Duplicate (Ctrl/Cmd D)"
+              className={iconBtn}
+            >
+              <Copy className="w-[17px] h-[17px]" strokeWidth={1.9} />
+            </button>
+            <button
+              type="button"
+              onClick={onMoveLayerUp}
+              disabled={!canMoveLayerUp}
+              aria-label="Move layer up"
+              title="Bring one layer forward"
+              className={iconBtn}
+            >
+              <BringToFront className="w-[17px] h-[17px]" strokeWidth={1.9} />
+            </button>
+            <button
+              type="button"
+              onClick={onMoveLayerDown}
+              disabled={!canMoveLayerDown}
+              aria-label="Move layer down"
+              title="Send one layer back"
+              className={iconBtn}
+            >
+              <SendToBack className="w-[17px] h-[17px]" strokeWidth={1.9} />
+            </button>
+            <button
+              type="button"
+              onClick={onDeleteSelected}
+              aria-label="Delete selected"
+              title="Delete (Del / Backspace)"
+              className={`${iconBtn} hover:text-danger`}
+            >
+              <Trash2 className="w-[17px] h-[17px]" strokeWidth={1.9} />
+            </button>
+          </div>
+        </>
+      )}
     </div>
   );
 }

@@ -1,9 +1,7 @@
 /// <reference lib="webworker" />
 import createCactus, { CactusWasmModule } from './cactusEngine.js';
 
-const NEEDLE3_MODEL_URL =
-  'https://huggingface.co/Cactus-Compute/needle3/resolve/c95d25b4efa1e9601e785d92438e4ade0dbddbf8/needle3.cact';
-const CACHE_NAME = 'stacklab-needle3-v1';
+import { NEEDLE3_CACHE_NAME as CACHE_NAME, NEEDLE3_MODEL_URL } from './modelAssets';
 
 type WorkerIncoming =
   | { type: 'INIT'; baseUrl: string }

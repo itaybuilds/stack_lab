@@ -1,59 +1,173 @@
-import { ShieldCheck } from 'lucide-react';
-import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
-import { needleClient } from './ai/needleClient';
-import {
-  areSuppressedCallsGroundedInPrompt,
-  buildCompactSystemPrompt,
-  describeToolCall,
-  groundNeedleToolCalls,
-  isLikelyNonEnglishPrompt,
-  SKETCH_TOOL_DEFINITIONS,
-  validateToolCalls,
-} from './ai/sketchTools';
-import { AiAssistantPanel, PendingConfirmation } from './components/AiAssistantPanel';
-import { DrawingBoard } from './components/DrawingBoard';
-import { DrawingToolbar } from './components/DrawingToolbar';
-import { InfoModals } from './components/InfoModals';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { AiSuggestion, buildContextSuggestions } from './ai/aiSuggestions';
+import { useAiCommands } from './ai/useAiCommands';
+import { AiCommandBar } from './components/AiCommandBar';
+import { DrawingBoard, DrawingBoardHandle, Viewport } from './components/DrawingBoard';
+import { DrawingToolbar, TOOL_SHORTCUTS } from './components/DrawingToolbar';
+import { InfoModals, ModalKind } from './components/InfoModals';
+import { SelectionBar } from './components/SelectionBar';
 import { Sidebar } from './components/Sidebar';
-import { TopHeader } from './components/TopHeader';
-import { Bounds, PaletteColor, Point, ToolMode } from './domain/diagramModel';
+import { SaveState, TopHeader } from './components/TopHeader';
 import {
-  applyAiCommandBatch,
+  Bounds,
+  getPaletteStyles,
+  PaletteColor,
+  Point,
+  ToolMode,
+} from './domain/diagramModel';
+import {
   createInitialHistoryState,
   diagramReducer,
+  duplicateIdsFor,
 } from './domain/commands';
+import { parseDocument, serializeDocument } from './domain/persistence';
 import { RecognitionResult } from './domain/recognition';
+import { downloadBlob, downloadText, exportFileStamp, svgToPngBlob } from './storage/exporters';
+import {
+  loadPrefs,
+  loadSavedDocument,
+  loadViewport,
+  Prefs,
+  saveDocument,
+  savePrefs,
+  saveViewport,
+} from './storage/localStore';
 
-const TOOLS_JSON = JSON.stringify(SKETCH_TOOL_DEFINITIONS);
+const AUTOSAVE_DELAY_MS = 350;
+const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  return Boolean(
+    el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)
+  );
+}
 
 export default function App() {
-  const [history, dispatch] = useReducer(diagramReducer, undefined, createInitialHistoryState);
+  const [history, dispatch] = useReducer(diagramReducer, undefined, () =>
+    createInitialHistoryState(loadSavedDocument())
+  );
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  const nodes = history.present.nodes;
+
+  const [prefs, setPrefs] = useState<Prefs>(loadPrefs);
+  const [initialViewport] = useState<Viewport | null>(loadViewport);
   const [tool, setTool] = useState<ToolMode>('pen');
-  const [activeColor, setActiveColor] = useState<PaletteColor>('slate');
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [statusText, setStatusText] = useState('Ready to draw');
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const selectedIdsRef = useRef(selectedIds);
+  selectedIdsRef.current = selectedIds;
+  // Label editing, layer order and the AI's "[selected]" hint apply to a single selection
+  const selectedId = selectedIds.length === 1 ? selectedIds[0] : null;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  const setSelectedId = useCallback((id: string | null) => setSelectedIds(id ? [id] : []), []);
+  const [stagedPrompt, setStagedPrompt] = useState<{ text: string; nonce: number } | null>(null);
+  const [statusText, setStatusText] = useState(() =>
+    nodes.length > 0 ? 'Restored your last diagram' : 'Ready to draw'
+  );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [openModal, setOpenModal] = useState<'about' | 'community' | null>(null);
+  const [openModal, setOpenModal] = useState<ModalKind | null>(null);
+  const [saveState, setSaveState] = useState<SaveState>('saved');
+  const [highlightIds, setHighlightIds] = useState<string[]>([]);
 
-  const [aiSnapshot, setAiSnapshot] = useState(() => needleClient.getSnapshot());
-  const [aiFeedback, setAiFeedback] = useState<string | null>(null);
-  const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
+  const boardRef = useRef<DrawingBoardHandle | null>(null);
+  const aiInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const viewportRef = useRef<Viewport>(initialViewport ?? { zoom: 1, panX: 0, panY: 0 });
+  const viewportTimerRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const autoSelectNewNodeRef = useRef(false);
 
-  const revisionRef = useRef(history.present.revision);
-  revisionRef.current = history.present.revision;
+  const palettes = getPaletteStyles(prefs.theme);
+  const activeColor = prefs.color;
+
+  // ---- Preferences & theme -------------------------------------------------
 
   useEffect(() => {
-    return needleClient.subscribe(() => {
-      setAiSnapshot({ ...needleClient.getSnapshot() });
-    });
+    document.documentElement.dataset.theme = prefs.theme;
+    savePrefs(prefs);
+  }, [prefs]);
+
+  const updatePrefs = useCallback((patch: Partial<Prefs>) => {
+    setPrefs((prev) => ({ ...prev, ...patch }));
   }, []);
 
-  // Clear selection if selected node was removed (undo/clear/delete)
+  // ---- Autosave ------------------------------------------------------------
+
+  const skipFirstSaveRef = useRef(true);
+  const dirtyRef = useRef(false);
+
+  const flushSave = useCallback(() => {
+    if (!dirtyRef.current) return;
+    dirtyRef.current = false;
+    const current = historyRef.current;
+    setSaveState(saveDocument(current.present.nodes, current.nextId) ? 'saved' : 'error');
+  }, []);
+
   useEffect(() => {
-    if (selectedId && !history.present.nodes.some((n) => n.id === selectedId)) {
-      setSelectedId(null);
+    if (skipFirstSaveRef.current) {
+      skipFirstSaveRef.current = false;
+      return;
     }
-  }, [history.present.nodes, selectedId]);
+    dirtyRef.current = true;
+    setSaveState('saving');
+    const timer = window.setTimeout(flushSave, AUTOSAVE_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [nodes, history.nextId, flushSave]);
+
+  // Never lose the last edit: write synchronously when the tab is hidden or closed
+  useEffect(() => {
+    const onHide = () => {
+      flushSave();
+      saveViewport(viewportRef.current);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') onHide();
+    };
+    window.addEventListener('pagehide', onHide);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', onHide);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [flushSave]);
+
+  const handleViewportChange = useCallback((viewport: Viewport) => {
+    viewportRef.current = viewport;
+    if (viewportTimerRef.current !== null) window.clearTimeout(viewportTimerRef.current);
+    viewportTimerRef.current = window.setTimeout(() => {
+      viewportTimerRef.current = null;
+      saveViewport(viewport);
+    }, 400);
+  }, []);
+
+  // ---- Selection -----------------------------------------------------------
+
+  // Drop selected ids whose nodes were removed (undo/clear/delete/AI edit)
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.length === 0) return prev;
+      const alive = new Set(nodes.map((n) => n.id));
+      const next = prev.filter((id) => alive.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [nodes]);
+
+  // After the Smart Pen recognizes a shape or arrow, select it so Enter labels it right away
+  useEffect(() => {
+    if (!autoSelectNewNodeRef.current) return;
+    autoSelectNewNodeRef.current = false;
+    const last = nodes[nodes.length - 1];
+    if (last && (last.type === 'shape' || last.type === 'connector')) {
+      setSelectedId(last.id);
+    }
+  }, [nodes, setSelectedId]);
+
+  const selectedIndex = selectedId ? nodes.findIndex((n) => n.id === selectedId) : -1;
+  const selectedNode = selectedIndex === -1 ? undefined : nodes[selectedIndex];
+
+  // ---- Diagram actions -----------------------------------------------------
 
   const handleUndo = useCallback(() => {
     dispatch({ type: 'UNDO' });
@@ -68,89 +182,66 @@ export default function App() {
   const handleClear = useCallback(() => {
     dispatch({ type: 'CLEAR_BOARD' });
     setSelectedId(null);
-    setPendingConfirmation(null);
-    setStatusText('Cleared canvas');
+    setStatusText('Cleared canvas · Undo restores it');
+  }, [setSelectedId]);
+
+  const handleSelectTool = useCallback((next: ToolMode) => {
+    setTool(next);
+    if (next === 'ink' || next === 'erase') setSelectedId(null);
+  }, [setSelectedId]);
+
+  const handleSelectAll = useCallback(() => {
+    const ids = historyRef.current.present.nodes.map((n) => n.id);
+    if (ids.length === 0) return;
+    setTool('select');
+    setSelectedIds(ids);
+    setStatusText(`Selected all ${ids.length} object${ids.length === 1 ? '' : 's'}`);
   }, []);
 
   const handleSelectColor = useCallback(
     (nextColor: PaletteColor) => {
-      setActiveColor(nextColor);
-      if (selectedId) {
-        dispatch({ type: 'SET_NODE_COLOR', id: selectedId, color: nextColor });
+      updatePrefs({ color: nextColor });
+      // Recolor only an explicit Select-tool selection, so picking the next pen color
+      // never repaints the shape that was just drawn.
+      if (selectedIds.length > 0 && tool === 'select') {
+        dispatch({ type: 'SET_NODES_COLOR', ids: selectedIds, color: nextColor });
       }
     },
-    [selectedId]
+    [selectedIds, tool, updatePrefs]
   );
-
-  const selectedIndex = selectedId
-    ? history.present.nodes.findIndex((n) => n.id === selectedId)
-    : -1;
-  const canMoveLayerUp =
-    selectedIndex !== -1 && selectedIndex < history.present.nodes.length - 1;
-  const canMoveLayerDown = selectedIndex > 0;
 
   const handleMoveLayer = useCallback(
     (direction: 'up' | 'down') => {
       if (!selectedId) return;
       dispatch({ type: 'REORDER_NODE_LAYER', id: selectedId, direction });
-      setStatusText(
-        direction === 'up' ? 'Moved element 1 layer up' : 'Moved element 1 layer down'
-      );
+      setStatusText(direction === 'up' ? 'Moved one layer forward' : 'Moved one layer back');
     },
     [selectedId]
   );
 
-  // Global keyboard shortcuts (disabled while typing inside inputs)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
+  const handleDeleteSelected = useCallback(() => {
+    const ids = selectedIdsRef.current;
+    if (ids.length === 0) return;
+    dispatch({ type: 'DELETE_NODES', ids });
+    setSelectedIds([]);
+    setStatusText(
+      ids.length === 1 ? 'Deleted object' : `Deleted ${ids.length} objects · Undo restores them`
+    );
+  }, []);
 
-      const mod = e.metaKey || e.ctrlKey;
-      if (mod && e.key.toLowerCase() === 'z') {
-        e.preventDefault();
-        if (e.shiftKey) {
-          handleRedo();
-        } else {
-          handleUndo();
-        }
-        return;
-      }
-
-      if (mod && e.key.toLowerCase() === 'y') {
-        e.preventDefault();
-        handleRedo();
-        return;
-      }
-
-      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) {
-        e.preventDefault();
-        dispatch({ type: 'DELETE_NODE', id: selectedId });
-        setSelectedId(null);
-        setStatusText('Deleted object');
-        return;
-      }
-
-      if (e.key === 'Escape') {
-        setSelectedId(null);
-        setOpenModal(null);
-        setMobileMenuOpen(false);
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo, selectedId]);
+  const handleDuplicate = useCallback(() => {
+    const current = historyRef.current;
+    const ids = selectedIdsRef.current;
+    const copies = duplicateIdsFor(current.present.nodes, ids, current.nextId);
+    if (copies.length === 0) return;
+    dispatch({ type: 'DUPLICATE_NODES', ids });
+    setSelectedIds(copies);
+    setStatusText(copies.length === 1 ? 'Duplicated object' : `Duplicated ${copies.length} objects`);
+  }, []);
 
   const handleCommitRecognition = useCallback(
     (result: RecognitionResult, sourceStrokes: Point[][]) => {
+      autoSelectNewNodeRef.current = result.type !== 'ink';
       dispatch({ type: 'COMMIT_RECOGNITION', result, sourceStrokes });
     },
     []
@@ -162,6 +253,10 @@ export default function App() {
 
   const handleMoveNode = useCallback((id: string, dx: number, dy: number) => {
     dispatch({ type: 'MOVE_NODE', id, dx, dy });
+  }, []);
+
+  const handleMoveNodes = useCallback((ids: string[], dx: number, dy: number) => {
+    dispatch({ type: 'MOVE_NODES', ids, dx, dy });
   }, []);
 
   const handleResizeNode = useCallback((id: string, bounds: Bounds) => {
@@ -179,249 +274,282 @@ export default function App() {
     dispatch({ type: 'UPDATE_LABEL', id, label });
   }, []);
 
-  const handleAddText = useCallback(
-    (position: Point, text: string, color: PaletteColor) => {
-      dispatch({ type: 'ADD_TEXT', position, text, color });
-    },
-    []
-  );
-
-  const handleDeleteNode = useCallback(
-    (id: string) => {
-      dispatch({ type: 'DELETE_NODE', id });
-      if (selectedId === id) setSelectedId(null);
-    },
-    [selectedId]
-  );
-
-  const handleLoadModel = useCallback(() => {
-    setAiFeedback(null);
-    needleClient.ensureLoaded().catch(() => {
-      // Snapshot errorMessage updates panel cleanly
-    });
+  const handleAddText = useCallback((position: Point, text: string, color: PaletteColor) => {
+    dispatch({ type: 'ADD_TEXT', position, text, color });
   }, []);
 
-  const handleCancelLoad = useCallback(() => {
-    needleClient.cancelLoad();
-    setAiFeedback('Model download cancelled. Drawing remains available.');
+  const handleDeleteNode = useCallback((id: string) => {
+    dispatch({ type: 'DELETE_NODE', id });
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : prev));
   }, []);
 
-  const handleSubmitPrompt = useCallback(
-    async (promptText: string) => {
-      setPendingConfirmation(null);
-      setAiFeedback(null);
+  // ---- Local AI ------------------------------------------------------------
 
-      if (isLikelyNonEnglishPrompt(promptText)) {
-        setAiFeedback(
-          'English commands are supported in v1 (e.g., "Add a blue rectangle called API Gateway").'
-        );
+  const getPlacementArea = useCallback((): Bounds | undefined => {
+    const visible = boardRef.current?.getVisibleWorldBounds();
+    if (!visible) return undefined;
+    // Keep free-placed AI shapes clear of the floating toolbar and command bar
+    const zoom = viewportRef.current.zoom;
+    const top = 64 / zoom;
+    const bottom = 130 / zoom;
+    if (visible.height - top - bottom < 160 / zoom) return visible;
+    return { ...visible, y: visible.y + top, height: visible.height - top - bottom };
+  }, []);
+
+  const handleAiApplied = useCallback((summary: string, changedIds: string[]) => {
+    setStatusText(summary);
+    setHighlightIds(changedIds);
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightIds([]);
+    }, 1800);
+  }, []);
+
+  const ai = useAiCommands({
+    historyRef,
+    selectedIdRef,
+    dispatch,
+    getPlacementArea,
+    onApplied: handleAiApplied,
+    autoWarm: prefs.autoLoadAi,
+  });
+
+  const suggestions = useMemo(
+    () => buildContextSuggestions(nodes, selectedIds),
+    [nodes, selectedIds]
+  );
+  const aiReady = ai.snapshot.status === 'ready' || ai.snapshot.status === 'thinking';
+  const aiPlaceholder =
+    selectedIds.length > 1
+      ? `Ask AI about these ${selectedIds.length} objects, or press Tab for a suggestion`
+      : suggestions.length > 0
+        ? `Ask AI: "${suggestions[0].prompt}" — Tab to use it`
+        : undefined;
+  const aiHint =
+    selectedNode?.type === 'shape' && !selectedNode.label
+      ? 'Press Enter to label this shape, then the AI can connect, recolor, or build around it.'
+      : suggestions.length === 0 &&
+          nodes.some((n) => n.type === 'shape') &&
+          !nodes.some((n) => n.type === 'shape' && n.label)
+        ? 'Label a shape (select it, press Enter) to unlock one-click AI actions.'
+        : null;
+
+  const focusAi = useCallback(() => {
+    if (prefs.aiBarCollapsed) updatePrefs({ aiBarCollapsed: false });
+    // Wait a frame so the input exists when the bar was collapsed
+    requestAnimationFrame(() => aiInputRef.current?.focus());
+  }, [prefs.aiBarCollapsed, updatePrefs]);
+
+  // One click from the selection bar: run on the model when it is loaded, otherwise stage the
+  // command in the input so a click never starts the 35 MB download by surprise.
+  const submitAi = ai.submit;
+  const handleRunSuggestion = useCallback(
+    (suggestion: AiSuggestion) => {
+      if (aiReady) {
+        submitAi(suggestion.prompt);
+      } else {
+        setStagedPrompt((prev) => ({ text: suggestion.prompt, nonce: (prev?.nonce ?? 0) + 1 }));
+        focusAi();
+      }
+    },
+    [aiReady, submitAi, focusAi]
+  );
+
+  // ---- Export / import -----------------------------------------------------
+
+  const handleExportSvg = useCallback(() => {
+    const out = boardRef.current?.buildExportSvg();
+    if (!out) return;
+    downloadText(out.svg, `sketch2flow-${exportFileStamp()}.svg`, 'image/svg+xml');
+    setStatusText('Exported SVG');
+  }, []);
+
+  const handleExportPng = useCallback(async () => {
+    const out = boardRef.current?.buildExportSvg();
+    if (!out) return;
+    try {
+      const blob = await svgToPngBlob(out.svg, out.width, out.height);
+      downloadBlob(blob, `sketch2flow-${exportFileStamp()}.png`);
+      setStatusText('Exported PNG');
+    } catch (err) {
+      setStatusText(err instanceof Error ? err.message : 'PNG export failed');
+    }
+  }, []);
+
+  const handleExportJson = useCallback(() => {
+    const current = historyRef.current;
+    downloadText(
+      serializeDocument(current.present.nodes, current.nextId, Date.now()),
+      `sketch2flow-${exportFileStamp()}.json`,
+      'application/json'
+    );
+    setStatusText('Saved JSON file');
+  }, []);
+
+  const handleImportFile = useCallback(async (file: File) => {
+    if (file.size > MAX_IMPORT_BYTES) {
+      setStatusText('That file is too large to open (5 MB max)');
+      return;
+    }
+    const parsed = parseDocument(await file.text());
+    if (!parsed.ok) {
+      setStatusText(`Could not open file: ${parsed.error}`);
+      return;
+    }
+    dispatch({ type: 'LOAD_DOCUMENT', nodes: parsed.nodes, nextId: parsed.nextId });
+    setSelectedId(null);
+    setStatusText(`Opened ${file.name} · Undo restores the previous board`);
+    window.setTimeout(() => boardRef.current?.zoomToFit(), 80);
+  }, [setSelectedId]);
+
+  // ---- Keyboard shortcuts --------------------------------------------------
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+
+      if (mod && key === 'k') {
+        e.preventDefault();
+        focusAi();
+        return;
+      }
+      if (isTypingTarget(e.target)) return;
+
+      if (mod && key === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if (mod && key === 'y') {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (mod && key === 'a') {
+        e.preventDefault();
+        handleSelectAll();
+        return;
+      }
+      if (mod && key === 'd') {
+        e.preventDefault();
+        handleDuplicate();
+        return;
+      }
+      if (mod || e.altKey) return;
+
+      if (e.key === '/') {
+        e.preventDefault();
+        focusAi();
+        return;
+      }
+      if (e.key === '?') {
+        e.preventDefault();
+        setOpenModal('shortcuts');
+        return;
+      }
+      if (e.key === 'Escape') {
+        setSelectedId(null);
+        setOpenModal(null);
+        setMobileMenuOpen(false);
         return;
       }
 
-      const expectedRevision = revisionRef.current;
-      const systemPrompt = buildCompactSystemPrompt(history.present.nodes, selectedId);
-
-      try {
-        const outcome = await needleClient.complete(promptText, systemPrompt, TOOLS_JSON);
-
-        if (revisionRef.current !== expectedRevision) {
-          setAiFeedback('Diagram changed while AI was running. Re-send your command to apply.');
+      const selection = selectedIdsRef.current;
+      if (selection.length > 0) {
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault();
+          handleDeleteSelected();
           return;
         }
-
-        const resp = outcome.response;
-        const primary = validateToolCalls(resp.function_calls);
-        const suppressed = validateToolCalls(resp.suppressed_calls);
-        const groundedPrimary = groundNeedleToolCalls(
-          primary.valid,
-          promptText,
-          history.present.nodes
-        );
-        const groundedSuppressed = groundNeedleToolCalls(
-          suppressed.valid,
-          promptText,
-          history.present.nodes
-        );
-
-        if (
-          groundedPrimary.length === 0 &&
-          groundedSuppressed.length > 0 &&
-          !resp.validation?.negation
-        ) {
-          const dryRun = applyAiCommandBatch(
-            history.present.nodes,
-            history.nextId,
-            groundedSuppressed
+        if (e.key === 'Enter' && selection.length === 1) {
+          e.preventDefault();
+          boardRef.current?.editLabel(selection[0]);
+          return;
+        }
+        if (e.key.startsWith('Arrow')) {
+          e.preventDefault();
+          const step = e.shiftKey ? 10 : 1;
+          const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+          const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+          dispatch(
+            selection.length === 1
+              ? { type: 'MOVE_NODE', id: selection[0], dx, dy }
+              : { type: 'MOVE_NODES', ids: selection, dx, dy }
           );
-          if (dryRun.ok) {
-            if (areSuppressedCallsGroundedInPrompt(groundedSuppressed, promptText)) {
-              const summary = dryRun.executedDescriptions.join('; ');
-              dispatch({
-                type: 'APPLY_AI_BATCH',
-                expectedRevision,
-                calls: groundedSuppressed,
-                summary,
-              });
-              setAiFeedback(`${summary} (${outcome.latencyMs} ms)`);
-              setStatusText(summary);
-              return;
-            }
-            setPendingConfirmation({
-              calls: groundedSuppressed,
-              expectedRevision,
-              confidence: resp.confidence ?? null,
-              reason: 'Low-confidence Needle 3 suggestion',
-            });
-            setAiFeedback(
-              `Review suggested change (${outcome.latencyMs} ms) before applying.`
-            );
-            return;
-          }
-          if (areSuppressedCallsGroundedInPrompt(groundedSuppressed, promptText)) {
-            setAiFeedback(dryRun.error);
-            return;
-          }
-        }
-
-        if (groundedPrimary.length === 0) {
-          if (primary.errors.length > 0) {
-            setAiFeedback(`Command rejected: ${primary.errors[0]}`);
-          } else {
-            setAiFeedback(
-              'No diagram action matched. Try e.g. "Add a blue rectangle called API Gateway" or "Connect Client to API Gateway".'
-            );
-          }
           return;
         }
-
-        const dryRun = applyAiCommandBatch(
-          history.present.nodes,
-          history.nextId,
-          groundedPrimary
-        );
-        if (!dryRun.ok) {
-          setAiFeedback(dryRun.error);
-          return;
-        }
-
-        const hasLowConfDelete =
-          groundedPrimary.some((c) => c.name === 'delete_shape') &&
-          typeof resp.confidence === 'number' &&
-          resp.confidence < 0.35;
-
-        if (hasLowConfDelete) {
-          setPendingConfirmation({
-            calls: groundedPrimary,
-            expectedRevision,
-            confidence: resp.confidence ?? null,
-            reason: 'Confirm deletion',
-          });
-          return;
-        }
-
-        const summary = dryRun.executedDescriptions.join('; ');
-        dispatch({
-          type: 'APPLY_AI_BATCH',
-          expectedRevision,
-          calls: groundedPrimary,
-          summary,
-        });
-        setAiFeedback(`${summary} (${outcome.latencyMs} ms)`);
-        setStatusText(summary);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Local AI request failed.';
-        setAiFeedback(msg);
       }
-    },
-    [history.present.nodes, history.nextId, selectedId]
-  );
 
-  const handleConfirmPending = useCallback(() => {
-    if (!pendingConfirmation) return;
-    if (revisionRef.current !== pendingConfirmation.expectedRevision) {
-      setAiFeedback('Board changed since suggestion was generated. Please re-run.');
-      setPendingConfirmation(null);
-      return;
-    }
-    const dryRun = applyAiCommandBatch(
-      history.present.nodes,
-      history.nextId,
-      pendingConfirmation.calls
-    );
-    if (!dryRun.ok) {
-      setAiFeedback(dryRun.error);
-      setPendingConfirmation(null);
-      return;
-    }
-    const summary = pendingConfirmation.calls.map(describeToolCall).join('; ');
-    dispatch({
-      type: 'APPLY_AI_BATCH',
-      expectedRevision: pendingConfirmation.expectedRevision,
-      calls: pendingConfirmation.calls,
-      summary,
-    });
-    setAiFeedback(summary);
-    setStatusText(summary);
-    setPendingConfirmation(null);
-  }, [pendingConfirmation, history.present.nodes, history.nextId]);
+      if (!e.shiftKey && !e.repeat) {
+        const match = TOOL_SHORTCUTS.find(
+          (t) => t.digit === e.key || t.letter.toLowerCase() === key
+        );
+        if (match) {
+          e.preventDefault();
+          handleSelectTool(match.id);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    focusAi,
+    handleUndo,
+    handleRedo,
+    handleDuplicate,
+    handleDeleteSelected,
+    handleSelectAll,
+    handleSelectTool,
+    setSelectedId,
+  ]);
 
   return (
-    <div className="h-[100dvh] flex flex-col bg-white overflow-hidden">
-      <TopHeader onOpenMobileMenu={() => setMobileMenuOpen(true)} />
+    <div className="h-[100dvh] flex flex-col bg-bg overflow-hidden">
+      <TopHeader
+        onOpenMobileMenu={() => setMobileMenuOpen(true)}
+        saveState={saveState}
+        theme={prefs.theme}
+        onToggleTheme={() => updatePrefs({ theme: prefs.theme === 'dark' ? 'light' : 'dark' })}
+        hasNodes={nodes.length > 0}
+        onExportPng={handleExportPng}
+        onExportSvg={handleExportSvg}
+        onExportJson={handleExportJson}
+        onImportJson={() => fileInputRef.current?.click()}
+        onClear={handleClear}
+        onOpenShortcuts={() => setOpenModal('shortcuts')}
+        onOpenAbout={() => setOpenModal('about')}
+      />
 
       <div className="flex-1 min-h-0 flex">
         <Sidebar
           mobileOpen={mobileMenuOpen}
+          expanded={prefs.sidebarExpanded}
+          onToggleExpanded={() => updatePrefs({ sidebarExpanded: !prefs.sidebarExpanded })}
           onCloseMobile={() => setMobileMenuOpen(false)}
           onOpenCommunityModal={() => setOpenModal('community')}
         />
 
         <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
-          <div className="flex items-center justify-between px-3.5 md:px-6 py-3 md:py-4 gap-3 shrink-0">
-            <div>
-              <h1 className="text-[20px] md:text-[23px] font-bold tracking-tight leading-tight text-[#1e293b]">
-                Sketch2Flow
-              </h1>
-              <p className="text-[12px] md:text-[13px] text-[#64748b] mt-0.5">
-                Freehand to professional diagrams
-              </p>
-            </div>
-
-            <div
-              className="flex items-center gap-1.5 text-[11px] text-[#64748b] whitespace-nowrap"
-              title="All drawing and Needle 3 inference run locally in your browser"
-            >
-              <ShieldCheck className="w-4 h-4 text-[#16a34a] shrink-0" />
-              <span className="hidden sm:inline">Runs locally in your browser</span>
-            </div>
-          </div>
-
-          <DrawingToolbar
-            tool={tool}
-            onSelectTool={setTool}
-            color={activeColor}
-            onSelectColor={handleSelectColor}
-            canUndo={history.past.length > 0}
-            canRedo={history.future.length > 0}
-            hasNodes={history.present.nodes.length > 0}
-            canMoveLayerUp={canMoveLayerUp}
-            canMoveLayerDown={canMoveLayerDown}
-            onMoveLayerUp={() => handleMoveLayer('up')}
-            onMoveLayerDown={() => handleMoveLayer('down')}
-            onUndo={handleUndo}
-            onRedo={handleRedo}
-            onClear={handleClear}
-          />
-
           <DrawingBoard
-            nodes={history.present.nodes}
+            ref={boardRef}
+            nodes={nodes}
             tool={tool}
             activeColor={activeColor}
-            selectedId={selectedId}
+            selectedIds={selectedIds}
+            theme={prefs.theme}
+            highlightIds={highlightIds}
+            initialViewport={initialViewport}
+            onViewportChange={handleViewportChange}
             onSelectNode={setSelectedId}
+            onSelectNodes={setSelectedIds}
             onCommitRecognition={handleCommitRecognition}
             onAddInk={handleAddInk}
             onMoveNode={handleMoveNode}
+            onMoveNodes={handleMoveNodes}
             onResizeNode={handleResizeNode}
             onResizeConnectorEndpoint={handleResizeConnectorEndpoint}
             onUpdateLabel={handleUpdateLabel}
@@ -429,22 +557,81 @@ export default function App() {
             onDeleteNode={handleDeleteNode}
             statusText={statusText}
             onStatusChange={setStatusText}
-          />
-
-          <AiAssistantPanel
-            status={aiSnapshot.status}
-            progress={aiSnapshot.progress}
-            errorMessage={aiSnapshot.errorMessage}
-            feedback={aiFeedback}
-            pendingConfirmation={pendingConfirmation}
-            onLoadModel={handleLoadModel}
-            onCancelLoad={handleCancelLoad}
-            onSubmitPrompt={handleSubmitPrompt}
-            onConfirmPending={handleConfirmPending}
-            onDismissPending={() => setPendingConfirmation(null)}
+            topOverlay={
+              <DrawingToolbar
+                tool={tool}
+                onSelectTool={handleSelectTool}
+                color={activeColor}
+                palettes={palettes}
+                onSelectColor={handleSelectColor}
+                canUndo={history.past.length > 0}
+                canRedo={history.future.length > 0}
+                hasSelection={selectedIds.length > 0}
+                canSelectAll={nodes.length > 0 && selectedIds.length < nodes.length}
+                onSelectAll={handleSelectAll}
+                canMoveLayerUp={selectedIndex !== -1 && selectedIndex < nodes.length - 1}
+                canMoveLayerDown={selectedIndex > 0}
+                onMoveLayerUp={() => handleMoveLayer('up')}
+                onMoveLayerDown={() => handleMoveLayer('down')}
+                onDuplicate={handleDuplicate}
+                onDeleteSelected={handleDeleteSelected}
+                onUndo={handleUndo}
+                onRedo={handleRedo}
+              />
+            }
+            selectionOverlay={
+              selectedIds.length > 0 ? (
+                <SelectionBar
+                  count={selectedIds.length}
+                  suggestions={suggestions}
+                  aiBusy={ai.activity !== null}
+                  onRunSuggestion={handleRunSuggestion}
+                  onAskAi={focusAi}
+                  onDuplicate={handleDuplicate}
+                  onDelete={handleDeleteSelected}
+                />
+              ) : undefined
+            }
+            bottomOverlay={
+              <AiCommandBar
+                inputRef={aiInputRef}
+                status={ai.snapshot.status}
+                progress={ai.snapshot.progress}
+                errorMessage={ai.snapshot.errorMessage}
+                feedback={ai.feedback}
+                activity={ai.activity}
+                pendingConfirmation={ai.pendingConfirmation}
+                suggestions={suggestions}
+                hint={aiHint}
+                placeholder={aiPlaceholder}
+                stagedPrompt={stagedPrompt}
+                collapsed={prefs.aiBarCollapsed}
+                onToggleCollapsed={() => updatePrefs({ aiBarCollapsed: !prefs.aiBarCollapsed })}
+                onLoadModel={ai.loadModel}
+                onCancelLoad={ai.cancelLoad}
+                onSubmitPrompt={ai.submit}
+                onConfirmPending={ai.confirmPending}
+                onDismissPending={ai.dismissPending}
+                onClearFeedback={ai.clearFeedback}
+              />
+            }
           />
         </main>
       </div>
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="application/json,.json"
+        className="hidden"
+        aria-hidden="true"
+        tabIndex={-1}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (file) void handleImportFile(file);
+        }}
+      />
 
       <InfoModals openModal={openModal} onClose={() => setOpenModal(null)} />
     </div>

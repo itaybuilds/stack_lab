@@ -12,34 +12,39 @@ Original design references are preserved under `public/assets/aistudio/`:
 
 ## 2. Design Tokens
 
-| Element | Color / Value | Notes |
-| --- | --- | --- |
-| Header background | `#142038` | Dark navy bar (`56px` mobile / `64px` desktop) with StackLab wordmark (`Layers` icon `#60a5fa`) |
-| Sidebar background | `#F1F5F9` | `232px` desktop rail; slide-over mobile drawer |
-| Canvas background | `#FFFFFF` | Infinite adaptive dot grid (`radial-gradient(#dce4ed)`) |
-| Primary / Selection | `#2563EB` / `#DBEAFE` | Active tools, selection dashed outline, resize handles |
-| AI Assistant accent | `#7C3AED` | Panel header icon & thinking indicator |
-| Palette colors | `slate`, `blue`, `red`, `green`, `amber` | Stroke + subtle derived shape fill |
+Colors are CSS variables in `src/index.css`, exposed to Tailwind through `@theme inline` (`bg-surface`, `text-ink`, `border-line`, `text-ai`, ...). `html[data-theme="dark"]` swaps the set; the theme follows the OS on first visit and is then remembered.
 
-Custom SVG favicon (`public/favicon.svg`) matches the `#142038` / `#60a5fa` StackLab layered mark.
+| Token | Light | Dark | Use |
+| --- | --- | --- | --- |
+| `--canvas` / `--grid` | `#ffffff` / `#c5d0de` | `#0e1626` / `#2b3a52` | Canvas and adaptive dot grid |
+| `--surface` / `--surface-2` | `#ffffff` / `#f1f5f9` | `#172133` / `#1f2c42` | Floating panels, rail, hover |
+| `--ink` / `--ink-2` / `--muted` | `#0f172a` / `#475569` / `#64748b` | `#f1f5f9` / `#cbd5e1` / `#94a3b8` | Text |
+| `--accent` | `#2563eb` | `#60a5fa` | Active tool, selection, handles |
+| `--ai` | `#7c3aed` | `#a78bfa` | AI bar, AI change pulse |
+| `--header` | `#142038` | `#070c16` | 48px header |
+
+Diagram colors stay the five palette names; `getPaletteStyles(theme)` returns a high-contrast dark variant (`PALETTE_STYLES_DARK`). Shapes use a `2.25px` stroke and `15px/600` labels that wrap up to three lines.
 
 ---
 
-## 3. Toolbar & Canvas Interactions
+## 3. Layout & Canvas Interactions
 
-### Drawing Toolbar (`src/components/DrawingToolbar.tsx`)
-- **Smart Pen** (`pen`): Default active tool; recognizes shapes, cylinders, lines, and arrows.
-- **Pen** (`ink`): Regular freehand pen that keeps strokes as editable raw ink.
-- **Select** (`select`): Select, drag-move, drag-resize (8 handles on shapes/ink; 2 endpoint handles on connectors), or double-click to edit labels.
-- **Erase** (`erase`): Click or drag continuously across elements to remove them (`eraseAlongSegment`).
-- **Text** (`text`): Click canvas or shape/connector to place or edit text inline.
-- **Palette Swatches**: Updates active stroke color and recolors currently selected element.
-- **Layer Ordering**: Move selected element one layer up (`BringToFront`) or down (`SendToBack`).
-- **History & Clear**: Undo (`Ctrl/Cmd+Z`), Redo (`Ctrl/Cmd+Shift+Z` or `Ctrl/Cmd+Y`), undoable Clear.
+The canvas fills the workspace; controls float over it.
 
-### Zoom & Pan Controls (`src/components/DrawingBoard.tsx`)
-- **Zoom**: `Ctrl/Cmd + Wheel`, trackpad pinch, `Ctrl/Cmd + +/-/0`, or bottom-left zoom pill (`-`, percentage reset, `+`, reset view) from `0.2%` to `800%`.
-- **Pan**: Plain wheel / two-finger scroll, `Space + Drag`, middle-mouse drag, or dragging empty canvas in Select mode.
+- **Header (48px)**: brand, autosave status (`Saved on this device` / `Saving…` / `Autosave failed`), `100% local`, **Export** menu (PNG, SVG, JSON save/open, Clear canvas), theme toggle, shortcuts.
+- **Sidebar**: 56px icon rail by default, expandable (remembered); slide-over drawer on mobile.
+- **Toolbar island (top center)**: Smart Pen `1/S`, Pen `2/P`, Select `3/V`, Erase `4/E`, Text `5/T`, palette, undo/redo, and (with a selection) duplicate, layer forward/back, delete. Palette recolors the selection only in Select mode.
+- **AI command bar (bottom center)**: `/` or `Ctrl/Cmd+K` focuses it; board-aware chips; `↑/↓` recalls prompts; collapsible to an **Ask AI** pill. See [AI_INTEGRATION.md](AI_INTEGRATION.md) section 4.
+- **Bottom left**: zoom out / percentage reset / zoom in / zoom to fit (`Shift+1`). **Bottom right**: live status.
+
+### Drawing & editing
+- **Draw then name**: a recognized shape or arrow is selected automatically; `Enter` opens its label editor. Starting the next stroke clears that selection.
+- **Select**: hover outline, drag to move with pink alignment guides against other shapes (edges and centers, `Alt` disables), bound connectors follow live, 8 resize handles, arrow keys nudge (`Shift` = 10px), `Ctrl/Cmd+D` duplicates.
+- **Multi-select**: drag on empty canvas with the Select tool to box-select (translucent accent box; anything it touches is selected), `Shift`/`Ctrl`/`Cmd`-click toggles one object, `Ctrl/Cmd+A` or the toolbar **Select all** button selects everything. Each selected object gets an outline plus a dashed group box. The group drags (with snapping), nudges, recolors, duplicates and deletes together; resize handles, `Enter` labeling and layer order apply to a single selection. Clicking one object inside a group narrows the selection to it. Empty-canvas drag no longer pans in Select: use `Space + drag`, wheel, middle mouse or two fingers.
+- **Selection bar**: floats above (or below) the selection with one-click AI commands, **Ask AI** (`/`), Duplicate and Delete. Hidden while dragging, resizing, drawing or editing a label.
+- **Erase**: red hover outline; click or sweep.
+- **Ink quality**: live stroke rendered from coalesced pointer samples with midpoint-curve smoothing; recognized shapes pop in.
+- **Zoom & pan**: `Ctrl/Cmd + wheel` / trackpad pinch at the cursor, two-finger pinch and pan on touch, plain wheel pans, `Space + drag`, middle mouse, `Ctrl/Cmd + +/-/0`, `0.2%`–`800%`.
 
 ### Fixed UX Regressions
 - Fixed inline text editor selection reset (`[editingKey]` dependency instead of `[editing]`) so typing preserves full words instead of overwriting with the last letter.

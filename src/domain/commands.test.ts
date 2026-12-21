@@ -3,6 +3,8 @@ import {
   applyAiCommandBatch,
   createInitialHistoryState,
   diagramReducer,
+  duplicateIdFor,
+  duplicateIdsFor,
 } from './commands';
 
 describe('Diagram Commands & Undo/Redo History', () => {
@@ -406,5 +408,128 @@ describe('Diagram Commands & Undo/Redo History', () => {
         expect(movedEnd.end.point).toEqual({ x: 600, y: 400 });
       }
     }
+  });
+});
+
+describe('Persistence, duplication & viewport-aware AI placement', () => {
+  const shapeAt = (x: number, y: number) => ({
+    type: 'shape' as const,
+    id: 's-1',
+    kind: 'rectangle' as const,
+    bounds: { x, y, width: 160, height: 54 },
+    color: 'blue' as const,
+    label: 'API',
+  });
+
+  it('boots from a saved document and keeps allocating ids after the saved nextId', () => {
+    let state = createInitialHistoryState({ nodes: [shapeAt(0, 0)], nextId: 12 });
+    expect(state.present.nodes).toHaveLength(1);
+    expect(state.past).toHaveLength(0);
+    state = diagramReducer(state, {
+      type: 'ADD_TEXT',
+      position: { x: 5, y: 5 },
+      text: 'hello',
+      color: 'slate',
+    });
+    expect(state.present.nodes[1].id).toBe('t-12');
+  });
+
+  it('duplicates a node with a fresh id and offset as one undoable step', () => {
+    let state = createInitialHistoryState({ nodes: [shapeAt(100, 100)], nextId: 2 });
+    state = diagramReducer(state, { type: 'DUPLICATE_NODE', id: 's-1' });
+    expect(state.present.nodes).toHaveLength(2);
+    const copy = state.present.nodes[1];
+    expect(copy.id).toBe(duplicateIdFor(shapeAt(0, 0), 2));
+    expect(copy.type === 'shape' && copy.bounds).toMatchObject({ x: 124, y: 124 });
+    expect(copy.type === 'shape' && copy.label).toBe('API');
+    state = diagramReducer(state, { type: 'UNDO' });
+    expect(state.present.nodes).toHaveLength(1);
+  });
+
+  it('moves, recolors, duplicates and deletes a multi-selection as single undoable steps', () => {
+    const a = shapeAt(0, 0);
+    const b = { ...shapeAt(300, 0), id: 's-2', label: 'DB' };
+    const link = {
+      type: 'connector' as const,
+      id: 'c-3',
+      start: { point: { x: 160, y: 40 }, shapeId: 's-1' },
+      end: { point: { x: 300, y: 40 }, shapeId: 's-2' },
+      direction: 'single' as const,
+      color: 'slate' as const,
+    };
+    let state = createInitialHistoryState({ nodes: [a, b, link], nextId: 4 });
+    const all = ['s-1', 's-2', 'c-3'];
+
+    state = diagramReducer(state, { type: 'MOVE_NODES', ids: all, dx: 50, dy: 20 });
+    expect(state.past).toHaveLength(1);
+    const movedLink = state.present.nodes[2];
+    if (movedLink.type !== 'connector') throw new Error('expected connector');
+    // The arrow stays attached to both shapes and follows them
+    expect(movedLink.start.shapeId).toBe('s-1');
+    expect(movedLink.end.shapeId).toBe('s-2');
+    expect(movedLink.end.point.x).toBeCloseTo(350, 0);
+
+    state = diagramReducer(state, { type: 'SET_NODES_COLOR', ids: ['s-1', 's-2'], color: 'red' });
+    expect(state.present.nodes.slice(0, 2).every((n) => n.color === 'red')).toBe(true);
+
+    const copyIds = duplicateIdsFor(state.present.nodes, all, state.nextId);
+    state = diagramReducer(state, { type: 'DUPLICATE_NODES', ids: all });
+    expect(state.present.nodes.map((n) => n.id).slice(3)).toEqual(copyIds);
+    const copiedLink = state.present.nodes[5];
+    if (copiedLink.type !== 'connector') throw new Error('expected connector');
+    // The copied arrow points at the copied shapes, not the originals
+    expect(copiedLink.start.shapeId).toBe(copyIds[0]);
+    expect(copiedLink.end.shapeId).toBe(copyIds[1]);
+
+    state = diagramReducer(state, { type: 'DELETE_NODES', ids: copyIds });
+    expect(state.present.nodes).toHaveLength(3);
+    state = diagramReducer(state, { type: 'DELETE_NODES', ids: all });
+    expect(state.present.nodes).toHaveLength(0);
+    state = diagramReducer(state, { type: 'UNDO' });
+    expect(state.present.nodes).toHaveLength(3);
+  });
+
+  it('imports a document as an undoable replacement without reusing ids', () => {
+    let state = createInitialHistoryState({ nodes: [shapeAt(0, 0)], nextId: 30 });
+    state = diagramReducer(state, {
+      type: 'LOAD_DOCUMENT',
+      nodes: [{ ...shapeAt(50, 50), id: 's-4', label: 'Imported' }],
+      nextId: 5,
+    });
+    expect(state.present.nodes.map((n) => n.id)).toEqual(['s-4']);
+    expect(state.nextId).toBe(30);
+    state = diagramReducer(state, { type: 'UNDO' });
+    expect(state.present.nodes.map((n) => n.id)).toEqual(['s-1']);
+  });
+
+  it('places free AI shapes inside the supplied viewport area', () => {
+    const area = { x: 5000, y: 3000, width: 800, height: 600 };
+    const res = applyAiCommandBatch(
+      [],
+      1,
+      [{ name: 'add_shape', arguments: { kind: 'rectangle', label: 'Far' } }],
+      area
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const added = res.nodes[0];
+    if (added.type !== 'shape') throw new Error('expected shape');
+    expect(added.bounds.x).toBeGreaterThanOrEqual(area.x);
+    expect(added.bounds.x + added.bounds.width).toBeLessThanOrEqual(area.x + area.width);
+    expect(added.bounds.y).toBeGreaterThanOrEqual(area.y);
+    expect(added.bounds.y + added.bounds.height).toBeLessThanOrEqual(area.y + area.height);
+  });
+
+  it('keeps relative AI placement next to an anchor far outside the original logical board', () => {
+    const anchor = shapeAt(4000, 2500);
+    const res = applyAiCommandBatch([anchor], 2, [
+      { name: 'add_shape', arguments: { kind: 'database', position: 'below', relativeTo: 'API' } },
+    ]);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const added = res.nodes[1];
+    if (added.type !== 'shape') throw new Error('expected shape');
+    expect(added.bounds.y).toBeGreaterThan(anchor.bounds.y + anchor.bounds.height);
+    expect(Math.abs(added.bounds.x + added.bounds.width / 2 - 4080)).toBeLessThan(1);
   });
 });
